@@ -19,8 +19,10 @@ import os
 from typing import Any, cast
 
 from hyperot import configurator
+from typing_extensions import override
 
-from modules.AgentTools.memory_store import MemoryStore
+from modules.AgentRuntime.genai_client import get_genai_client
+from modules.AgentTools.memory_store import _LOCK, MemoryStore
 
 config = configurator.BotConfig.get("hyper-bot")
 
@@ -88,9 +90,32 @@ class StickerStore(MemoryStore):
     def __init__(self, path: str = STICKERS_PATH, limit: int | None = None) -> None:
         if limit is None:
             limit = int(config.others.get("agent_sticker_limit") or 500)
+        self._by_md5: dict[str, dict[str, Any]] = {}
+        self._by_id: dict[int, dict[str, Any]] = {}
         super().__init__(path, limit=limit)
         self.files_dir = path + ".files"
         os.makedirs(self.files_dir, exist_ok=True)
+        self._rebuild_indexes()
+
+    @override
+    def _after_add_locked(self, entry: dict[str, Any]) -> None:
+        self._by_id[int(entry["id"])] = entry
+        md5 = entry.get("md5")
+        if isinstance(md5, str):
+            self._by_md5[md5] = entry
+
+    @override
+    def _after_delete_locked(self, entry: dict[str, Any]) -> None:
+        self._by_id.pop(int(entry.get("id", -1)), None)
+        md5 = entry.get("md5")
+        if isinstance(md5, str):
+            self._by_md5.pop(md5, None)
+
+    def _rebuild_indexes(self) -> None:
+        self._by_md5 = {
+            md5: entry for entry in self.entries if isinstance((md5 := entry.get("md5")), str) and md5
+        }
+        self._by_id = {int(entry["id"]): entry for entry in self.entries if "id" in entry}
 
     # ------------------------------------------------------------------ #
     # 增删查
@@ -103,20 +128,21 @@ class StickerStore(MemoryStore):
         超出 limit 时 MemoryStore 淘汰最旧条目，这里同步回收其图片文件。
         """
         md5 = hashlib.md5(raw).hexdigest()
-        for entry in self.entries:
-            if entry.get("md5") == md5:
-                return entry
+        existed = self.find_by_md5(raw)
+        if existed is not None:
+            return existed
         file_path = os.path.join(self.files_dir, f"{md5}{_guess_ext(raw)}")
         _atomic_write(file_path, raw)
         before = len(self.entries)
         oldest = self.entries[0] if before >= self.limit else None
-        mem_id = self.add(_index_text(keywords, desc, md5))
+        mem_id = self.add(
+            _index_text(keywords, desc, md5),
+            extra={"file": file_path, "md5": md5, "adder": adder, "keywords": keywords, "desc": desc},
+        )
         entry = self._entry_by_id(mem_id)
         if entry is None:
             # 理论不可达（text 已按 md5 保证唯一）；不写半截元数据，文件保留可手动清理
             return {}
-        entry.update({"file": file_path, "md5": md5, "adder": adder, "keywords": keywords, "desc": desc})
-        self._persist()
         if oldest is not None and len(self.entries) <= before:
             _unlink(oldest.get("file"))  # 超量淘汰：回收最旧条目的图片
         return entry
@@ -132,15 +158,14 @@ class StickerStore(MemoryStore):
         return entry
 
     def get(self, sticker_id: int) -> dict[str, Any] | None:
-        return self._entry_by_id(int(sticker_id))
+        with _LOCK:
+            return self._by_id.get(int(sticker_id))
 
     def find_by_md5(self, raw: bytes) -> dict[str, Any] | None:
         """按图片内容查已收藏条目（重复收藏时跳过描述生成）。"""
         md5 = hashlib.md5(raw).hexdigest()
-        for entry in self.entries:
-            if entry.get("md5") == md5:
-                return entry
-        return None
+        with _LOCK:
+            return self._by_md5.get(md5)
 
     def search(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
         """混合检索（向量 + 关键词 + 时间加权），返回带 score 的条目列表。"""
@@ -156,10 +181,7 @@ class StickerStore(MemoryStore):
     # ------------------------------------------------------------------ #
 
     def _entry_by_id(self, sticker_id: int) -> dict[str, Any] | None:
-        for entry in self.entries:
-            if int(entry.get("id", -1)) == sticker_id:
-                return entry
-        return None
+        return self._by_id.get(sticker_id)
 
 
 async def describe_sticker_image(raw: bytes, hint: str = "") -> str:
@@ -169,13 +191,12 @@ async def describe_sticker_image(raw: bytes, hint: str = "") -> str:
         return ""
     try:
         import filetype
-        from google import genai
         from google.genai import types as genai_types
 
         guessed = filetype.guess(raw)
         mime = guessed.mime if guessed is not None else "image/png"
         model = cast(str, config.others.get("gemini_model") or "gemini-3.5-flash-lite")
-        cli = genai.Client(api_key=key)
+        cli = get_genai_client(str(key))
         prompt = STICKER_DESCRIBE_PROMPT.format(hint=hint.strip() or "（无）")
         res = await asyncio.to_thread(
             cli.models.generate_content,
@@ -201,6 +222,11 @@ def get_sticker_store() -> StickerStore:
     if _STORE is None:
         _STORE = StickerStore()
     return _STORE
+
+
+def release_sticker_store() -> None:
+    global _STORE
+    _STORE = None
 
 
 async def download_sticker_image(source: str) -> bytes | None:

@@ -22,6 +22,7 @@ from modules.AgentRuntime.document_reader import (
     parse_document,
     render_pdf_pages,
 )
+from modules.AgentRuntime.genai_client import get_genai_client
 from modules.AgentTools.info_tools import GEMINI_MODEL
 from modules.AgentTools.registry import AgentToolBase, ToolContext, tool
 
@@ -63,6 +64,14 @@ async def _download_url(url: str) -> bytes:
     return data
 
 
+def _read_local_document(path: str) -> bytes:
+    with open(path, "rb") as file:
+        data = file.read()
+    if len(data) > MAX_DOCUMENT_BYTES:
+        raise DocumentReadError(f"文件超过读取上限 ({MAX_DOCUMENT_BYTES // 1024 // 1024} MB)")
+    return data
+
+
 async def _payload_bytes(payload: dict[str, Any]) -> bytes:
     encoded = payload.get("base64")
     if isinstance(encoded, str) and encoded:
@@ -83,11 +92,7 @@ async def _payload_bytes(payload: dict[str, Any]) -> bytes:
             return data_uri
         path = value[7:] if value.startswith("file://") else value
         if os.path.isfile(path):
-            with open(path, "rb") as file:
-                data = file.read()
-            if len(data) > MAX_DOCUMENT_BYTES:
-                raise DocumentReadError(f"文件超过读取上限 ({MAX_DOCUMENT_BYTES // 1024 // 1024} MB)")
-            return data
+            return await asyncio.to_thread(_read_local_document, path)
     raise DocumentReadError("QQ 文件没有可用的下载地址或内容")
 
 
@@ -233,10 +238,9 @@ async def _vision_document(filename: str, images: list[bytes], mime_types: list[
     key = config.others.get("gemini_key")
     if not key or not images:
         return None
-    from google import genai
     from google.genai import types as genai_types
 
-    client = genai.Client(api_key=key)
+    client = get_genai_client(str(key))
     parts: list[Any] = [
         genai_types.Part.from_text(
             text=(

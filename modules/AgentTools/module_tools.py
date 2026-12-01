@@ -14,7 +14,7 @@ class ModuleTools(AgentToolBase):
         """列出可调用的功能模块及触发方式(命令/触发词,来自各模块帮助)"""
         return await ctx.runtime.list_modules()
 
-    @tool(group="general", preserve=True)
+    @tool(group="general", preserve=True, parallel_safe=False)
     async def run_module(self, ctx: ToolContext, module: str, command: str) -> str:
         """调用功能模块:command 为完整消息文本(如 ".q xxx" 或触发词"透我");
         模块想发送的内容会被捕获为段 JSON 返回,由你决定是否转发"""

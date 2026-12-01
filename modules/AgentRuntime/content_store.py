@@ -40,17 +40,36 @@ MAX_ITEM_CHARS = max(0, _config_int("agent_content_max_item_chars", 10_000_000))
 TTL_HOURS = _config_int("agent_content_ttl_hours", 168)
 MAX_ITEMS_PER_SCOPE = _config_int("agent_content_max_items", 300)
 MAX_TOTAL_MB = _config_int("agent_content_max_mb", 512)
-CLEANUP_INTERVAL_SECONDS = max(1, _config_int("agent_content_cleanup_interval", 60))
+CLEANUP_INTERVAL_SECONDS = max(1, _config_int("agent_content_cleanup_interval", 600))
 SEARCH_SNIPPET_CHARS = max(100, _config_int("agent_content_search_snippet_chars", 1200))
 
 _STORE_LOCK = threading.RLock()
-_last_cleanup = 0.0
+_SCOPE_LOCKS_GUARD = threading.Lock()
+_SCOPE_LOCKS: dict[str, threading.RLock] = {}
+_scope_last_cleanup: dict[str, float] = {}
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 def _safe_scope(scope: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", scope or "default").strip("._")
     return (cleaned or "default")[:100]
+
+
+def _scope_lock(scope: str) -> threading.RLock:
+    with _SCOPE_LOCKS_GUARD:
+        lock = _SCOPE_LOCKS.get(scope)
+        if lock is None:
+            lock = threading.RLock()
+            _SCOPE_LOCKS[scope] = lock
+        return lock
+
+
+def _scope_locks_snapshot() -> list[threading.RLock]:
+    with _SCOPE_LOCKS_GUARD:
+        names = set(_SCOPE_LOCKS)
+        if ROOT_DIR.is_dir():
+            names.update(path.name for path in ROOT_DIR.iterdir() if path.is_dir())
+    return [_scope_lock(name) for name in sorted(names)]
 
 
 def _atomic_write(path: Path, data: str) -> None:
@@ -105,6 +124,7 @@ class ContentStore:
     def __init__(self, scope: str) -> None:
         self.scope = _safe_scope(scope)
         self.directory = ROOT_DIR / self.scope
+        self._lock = _scope_lock(self.scope)
 
     @staticmethod
     def should_preserve(text: str) -> bool:
@@ -150,7 +170,7 @@ class ContentStore:
         }
         if metadata:
             meta["metadata"] = metadata
-        with _STORE_LOCK:
+        with self._lock:
             self.directory.mkdir(parents=True, exist_ok=True)
             _atomic_write(text_path, stored)
             _atomic_write_json(meta_path, meta)
@@ -162,7 +182,7 @@ class ContentStore:
             text_path, meta_path = self._paths(content_id)
         except ValueError:
             return None
-        with _STORE_LOCK:
+        with self._lock:
             if not text_path.is_file():
                 with contextlib.suppress(OSError):
                     meta_path.unlink()
@@ -179,7 +199,7 @@ class ContentStore:
         if not self.directory.is_dir():
             return []
         entries: list[dict[str, Any]] = []
-        with _STORE_LOCK:
+        with self._lock:
             for meta_path in self.directory.glob("*.json"):
                 meta = self._load_meta(meta_path)
                 if meta is not None:
@@ -203,7 +223,7 @@ class ContentStore:
 
     def read(self, content_id: str, offset: int = 0, limit: int = 4000) -> dict[str, Any]:
         """Read a character range and return the continuation cursor."""
-        with _STORE_LOCK:
+        with self._lock:
             info = self.info(content_id)
             if info is None:
                 return {"error": f"内容 {content_id} 不存在或已清理"}
@@ -241,7 +261,7 @@ class ContentStore:
         terms = _query_terms(query)
         if not terms:
             return {"error": "搜索关键词不能为空"}
-        with _STORE_LOCK:
+        with self._lock:
             info = self.info(content_id)
             if info is None:
                 return {"error": f"内容 {content_id} 不存在或已清理"}
@@ -325,17 +345,57 @@ class ContentStore:
             _atomic_write_json(path, meta)
 
     def _maybe_cleanup_locked(self) -> None:
-        global _last_cleanup
         now = time.time()
         scope_count = len(list(self.directory.glob("*.json"))) if self.directory.is_dir() else 0
         scope_overflow = MAX_ITEMS_PER_SCOPE > 0 and scope_count > MAX_ITEMS_PER_SCOPE
-        if not scope_overflow and now - _last_cleanup < CLEANUP_INTERVAL_SECONDS:
+        with _SCOPE_LOCKS_GUARD:
+            last_cleanup = _scope_last_cleanup.get(self.scope, 0.0)
+        if not scope_overflow and now - last_cleanup < CLEANUP_INTERVAL_SECONDS:
             return
         try:
             with contextlib.suppress(Exception):
-                cleanup_all_locked(now)
+                _cleanup_scope_locked(self.directory, now)
         finally:
-            _last_cleanup = now
+            with _SCOPE_LOCKS_GUARD:
+                _scope_last_cleanup[self.scope] = now
+
+
+def _iter_scope_entries(directory: Path) -> list[tuple[Path, Path, dict[str, Any]]]:
+    entries: list[tuple[Path, Path, dict[str, Any]]] = []
+    if not directory.is_dir():
+        return entries
+    for meta_path in directory.glob("*.json"):
+        text_path = meta_path.with_suffix(".txt")
+        if not text_path.is_file():
+            with contextlib.suppress(OSError):
+                meta_path.unlink()
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            _delete_entry(text_path, meta_path)
+            continue
+        if isinstance(meta, dict):
+            entries.append((text_path, meta_path, meta))
+    return entries
+
+
+def _cleanup_scope_locked(directory: Path, now: float) -> None:
+    entries = _iter_scope_entries(directory)
+    if TTL_HOURS > 0:
+        cutoff = now - TTL_HOURS * 3600
+        survivors: list[tuple[Path, Path, dict[str, Any]]] = []
+        for entry in entries:
+            if _accessed_at(entry[2]) < cutoff:
+                _delete_entry(entry[0], entry[1])
+            else:
+                survivors.append(entry)
+        entries = survivors
+    if MAX_ITEMS_PER_SCOPE <= 0:
+        return
+    entries.sort(key=_entry_accessed)
+    for text_path, meta_path, _ in entries[: max(0, len(entries) - MAX_ITEMS_PER_SCOPE)]:
+        _delete_entry(text_path, meta_path)
 
 
 def _iter_entries() -> list[tuple[Path, Path, dict[str, Any]]]:
@@ -376,23 +436,27 @@ def cleanup_all_locked(now: float | None = None) -> dict[str, int]:
 
     if TTL_HOURS > 0:
         cutoff = now - TTL_HOURS * 3600
+        survivors: list[tuple[Path, Path, dict[str, Any]]] = []
         for text_path, meta_path, meta in entries:
-            accessed = float(meta.get("accessed_at") or meta.get("created_at") or 0)
-            if accessed < cutoff:
+            if _accessed_at(meta) < cutoff:
                 _delete_entry(text_path, meta_path)
                 removed["expired"] += 1
-        entries = _iter_entries()
+            else:
+                survivors.append((text_path, meta_path, meta))
+        entries = survivors
 
     if MAX_ITEMS_PER_SCOPE > 0:
         by_scope: dict[str, list[tuple[Path, Path, dict[str, Any]]]] = {}
         for entry in entries:
             by_scope.setdefault(str(entry[2].get("scope") or entry[0].parent.name), []).append(entry)
+        removed_paths: set[Path] = set()
         for scoped in by_scope.values():
             scoped.sort(key=_entry_accessed)
             for text_path, meta_path, _ in scoped[: max(0, len(scoped) - MAX_ITEMS_PER_SCOPE)]:
                 _delete_entry(text_path, meta_path)
+                removed_paths.add(meta_path)
                 removed["overflow"] += 1
-        entries = _iter_entries()
+        entries = [entry for entry in entries if entry[1] not in removed_paths]
 
     if MAX_TOTAL_MB > 0:
         total_bytes = 0
@@ -433,8 +497,13 @@ def cleanup_all_locked(now: float | None = None) -> dict[str, int]:
 
 def cleanup_all() -> dict[str, int]:
     """Thread-safe cleanup entry point for startup and periodic maintenance."""
-    global _last_cleanup
     with _STORE_LOCK:
-        result = cleanup_all_locked()
-        _last_cleanup = time.time()
-        return result
+        scope_locks = _scope_locks_snapshot()
+        for lock in scope_locks:
+            lock.acquire()
+        try:
+            result = cleanup_all_locked()
+            return result
+        finally:
+            for lock in reversed(scope_locks):
+                lock.release()

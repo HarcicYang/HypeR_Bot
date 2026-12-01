@@ -32,7 +32,7 @@ def _cooldown_left(scene_key: str) -> float:
 
 
 class StickerTools(AgentToolBase):
-    @tool(group="sticker", scenes=("group", "private"))
+    @tool(group="sticker", scenes=("group", "private"), parallel_safe=False)
     async def sticker_add(self, ctx: ToolContext, url: str, keywords: str = "") -> str:
         """收藏一张图片到全局表情包库，Gemini 自动生成描述摘要。
 
@@ -53,7 +53,7 @@ class StickerTools(AgentToolBase):
             f"关键词:{entry.get('keywords') or '(无)'}"
         )
 
-    @tool(group="sticker", scenes=("group", "private"))
+    @tool(group="sticker", scenes=("group", "private"), parallel_safe=False)
     async def sticker_delete(self, ctx: ToolContext, sticker_id: int) -> str:
         """从全局表情包库删除指定 id 的表情包（库内所有用户共享，不区分收藏者）。
 
@@ -79,7 +79,7 @@ class StickerTools(AgentToolBase):
         items = await asyncio.to_thread(store.search, query, top_k)
         return json.dumps({"items": items, "total": store.count()}, ensure_ascii=False)
 
-    @tool(group="sticker", scenes=("group", "private"))
+    @tool(group="sticker", scenes=("group", "private"), parallel_safe=False)
     async def sticker_send(self, ctx: ToolContext, sticker_id: int) -> str:
         """把指定 id 的表情包以 QQ 表情形式发送到当前会话（不带任何解释文字）。
 

@@ -21,6 +21,7 @@ from typing import Any, Literal, Union, cast, get_args, get_origin, get_type_hin
 from hyperot import configurator
 from hyperot.v2 import ClientAPI, Image, Mention, Message, Quote, Text
 
+from modules.AgentRuntime.config_io import set_config_other
 from modules.AgentRuntime.content_store import INLINE_CHARS, ContentStore
 from modules.AgentRuntime.models import EvType, PermGroup
 
@@ -182,6 +183,7 @@ class ToolRegistration:
     sub_visible: bool = True  # SubAgent 可见
     system_visible: bool = False  # System Context 可见(默认最小权限工具集)
     preserve: bool = False  # 大结果自动保存全文并返回 content_id
+    parallel_safe: bool = True  # 同轮无依赖时可与其他安全工具并发
 
     def visible_for(self, role: str) -> bool:
         if role == "sub":
@@ -254,6 +256,8 @@ def _coerce(anno: Any, value: Any, name: str) -> Any:
 class ToolRegistry:
     _tools: dict[str, ToolRegistration] = {}
     _disabled: dict[str, float] = {}
+    _version: int = 0
+    _schema_cache: dict[str, tuple[int, list[dict[str, Any]]]] = {}
     PERMANENT = -1.0
 
     # -- 动态禁用/启用状态(持久化到 config.json 的 others.agent_func_disabled) --
@@ -280,13 +284,9 @@ class ToolRegistry:
     def _save_disabled(cls) -> None:
         """持久化到 config.json,并同步内存 config.others。"""
         cls._prune_expired()
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            cfg = json.load(f)
-        others = cfg.setdefault("others", {})
-        others["agent_func_disabled"] = {name: until for name, until in cls._disabled.items()}
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
-        config.others["agent_func_disabled"] = others["agent_func_disabled"]
+        disabled = {name: until for name, until in cls._disabled.items()}
+        set_config_other("agent_func_disabled", disabled)
+        config.others["agent_func_disabled"] = disabled
 
     @classmethod
     def is_disabled(cls, name: str) -> bool:
@@ -349,6 +349,7 @@ class ToolRegistry:
         sub_visible: bool = True,
         system_visible: bool = False,
         preserve: bool = False,
+        parallel_safe: bool = True,
     ) -> None:
         hints = get_type_hints(method)
         sig = inspect.signature(method)
@@ -378,12 +379,20 @@ class ToolRegistry:
             sub_visible=sub_visible,
             system_visible=system_visible,
             preserve=preserve,
+            parallel_safe=parallel_safe,
         )
+        cls._version += 1
+        cls._schema_cache.clear()
 
     @classmethod
     def schema(cls, role: str = "main") -> list[dict[str, Any]]:
         """按角色返回可见工具的 OpenAI schema,并按分组和名称确定性排序。"""
-        return [t.serialize_openai() for t in cls.registrations() if t.visible_for(role)]
+        cached = cls._schema_cache.get(role)
+        if cached is None or cached[0] != cls._version:
+            schema = [t.serialize_openai() for t in cls.registrations() if t.visible_for(role)]
+            cached = (cls._version, schema)
+            cls._schema_cache[role] = cached
+        return [dict(item) for item in cached[1]]
 
     @classmethod
     async def dispatch(cls, name: str, params: dict[str, Any], ctx: "ToolContext") -> Any:
@@ -489,6 +498,7 @@ def tool(
     sub_visible: bool = True,
     system_visible: bool = False,
     preserve: bool = False,
+    parallel_safe: bool = True,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         cast(Any, func).__agent_tool__ = (
@@ -502,6 +512,7 @@ def tool(
             sub_visible,
             system_visible,
             preserve,
+            parallel_safe,
         )
         return func
 
@@ -518,7 +529,19 @@ class AgentToolBase:
             spec = getattr(attr, "__agent_tool__", None)
             if spec is None:
                 continue
-            name, desc, perm, scenes, release, group, main_visible, sub_visible, system_visible, preserve = spec
+            (
+                name,
+                desc,
+                perm,
+                scenes,
+                release,
+                group,
+                main_visible,
+                sub_visible,
+                system_visible,
+                preserve,
+                parallel_safe,
+            ) = spec
             ToolRegistry.register(
                 name,
                 desc,
@@ -532,6 +555,7 @@ class AgentToolBase:
                 sub_visible,
                 system_visible,
                 preserve,
+                parallel_safe,
             )
 
 

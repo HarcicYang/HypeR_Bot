@@ -198,7 +198,7 @@ async def _build_forward_nodes(
 
 
 class MessageTools(AgentToolBase):
-    @tool(group="qq", sub_visible=False)
+    @tool(group="qq", sub_visible=False, parallel_safe=False)
     async def send_group_msg(self, ctx: ToolContext, group_id: int, message: SegmentsArg) -> Any:
         """向指定群发送消息。
 
@@ -222,7 +222,7 @@ class MessageTools(AgentToolBase):
         result = await ctx.actions.group(str(group_id)).send(new_mess)
         return f"群消息发送成功：group_id={group_id}，message_id={result.message_id}"
 
-    @tool(group="qq", sub_visible=False)
+    @tool(group="qq", sub_visible=False, parallel_safe=False)
     async def send_private_msg(self, ctx: ToolContext, user_id: int, message: SegmentsArg) -> Any:
         """向指定用户私聊发送消息（需有对方好友）。
 
@@ -266,7 +266,7 @@ class MessageTools(AgentToolBase):
         await ctx.actions.group(str(group_id)).poke(user_id)
         return f"戳一戳请求已发送：group_id={group_id}，user_id={user_id}"
 
-    @tool(group="qq", sub_visible=False)
+    @tool(group="qq", sub_visible=False, parallel_safe=False)
     async def collected_send(
         self,
         ctx: ToolContext,
@@ -345,7 +345,7 @@ class MessageTools(AgentToolBase):
         target = f"code={code}" if code is not None else f"emoji={emoji}"
         return f"表情回应{action}请求已发送：group_id={group_id}，message_id={message_id}，{target}"
 
-    @tool(group="qq", sub_visible=False)
+    @tool(group="qq", sub_visible=False, parallel_safe=False)
     async def del_msg(self, ctx: ToolContext, message_id: int) -> str:
         """撤回消息（如果你没有管理员，就只可撤回自己发送的）。
 

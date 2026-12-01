@@ -10,6 +10,7 @@ import os
 import re
 import time
 import traceback
+from collections import OrderedDict
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
@@ -22,6 +23,7 @@ import ModuleClass
 from modules.AgentRuntime.api_profiles import ApiProfileManager, ApiRuntime
 from modules.AgentRuntime.capture import CaptureActions as _CaptureActions
 from modules.AgentRuntime.capture import decode_message_event as _decode_event
+from modules.AgentRuntime.config_io import set_config_other
 from modules.AgentRuntime.dsml import parse_embedded_tool_calls as _parse_embedded_tool_calls
 from modules.AgentRuntime.models import (
     HISTORY_PATH,
@@ -33,6 +35,7 @@ from modules.AgentRuntime.models import (
     SessionKey,
 )
 from modules.AgentRuntime.profiles import AgentProfile as _AgentProfile
+from modules.AgentRuntime.profiles import current_profile_name as _current_profile_name
 from modules.AgentRuntime.profiles import history_needs_profile_summary as _history_needs_profile_summary
 from modules.AgentRuntime.profiles import load_profiles as _runtime_load_profiles
 from modules.AgentRuntime.prompts import (
@@ -60,6 +63,7 @@ logger.set_level(config.log_level)
 
 # 缓冲条目是 pydantic repr（如 OneBotImage(source='...', ...)），多模态通道按此提取图片来源。
 _REPR_IMAGE_RE = re.compile(r"(?:OneBot)?Image\(source='([^']+)'")
+_REPR_TEXT_RE = re.compile(r"(?:OneBot)?Text\(text=(?:'((?:\\.|[^'])*)'|\"((?:\\.|[^\"])*)\")\)")
 
 _concurrency_limit: int = int(config.others.get("agent_max_concurrency") or 0)
 _semaphore: asyncio.Semaphore | None = None
@@ -77,6 +81,66 @@ _GOOGLE_HOST_MARKERS = (
 )
 
 _RAG_QUERY_LIMIT = 4000
+_USER_PARTS_CACHE_LIMIT = 256
+_IMAGE_URI_CACHE_LIMIT = 32
+_IMAGE_URI_CACHE_MAX_CHARS = 32 * 1024 * 1024
+_IMAGE_URI_CACHE: OrderedDict[str, str] = OrderedDict()
+_IMAGE_URI_CACHE_CHARS = 0
+
+
+def _cached_image_uri(source: str) -> str | None:
+    uri = _IMAGE_URI_CACHE.get(source)
+    if uri is not None:
+        _IMAGE_URI_CACHE.move_to_end(source)
+    return uri
+
+
+def _cache_image_uri(source: str, uri: str) -> None:
+    global _IMAGE_URI_CACHE_CHARS
+    if len(uri) > _IMAGE_URI_CACHE_MAX_CHARS:
+        return
+    previous = _IMAGE_URI_CACHE.pop(source, None)
+    if previous is not None:
+        _IMAGE_URI_CACHE_CHARS -= len(previous)
+    _IMAGE_URI_CACHE[source] = uri
+    _IMAGE_URI_CACHE_CHARS += len(uri)
+    while len(_IMAGE_URI_CACHE) > _IMAGE_URI_CACHE_LIMIT or _IMAGE_URI_CACHE_CHARS > _IMAGE_URI_CACHE_MAX_CHARS:
+        _, removed = _IMAGE_URI_CACHE.popitem(last=False)
+        _IMAGE_URI_CACHE_CHARS -= len(removed)
+
+
+def clear_image_uri_cache() -> None:
+    global _IMAGE_URI_CACHE_CHARS
+    _IMAGE_URI_CACHE.clear()
+    _IMAGE_URI_CACHE_CHARS = 0
+
+
+def _file_image_data_uri(path: str) -> str | None:
+    try:
+        import filetype
+
+        with open(path, "rb") as file:
+            raw_bytes = file.read()
+        guessed = filetype.guess(raw_bytes)
+        mime = guessed.mime if guessed else "image/png"
+        encoded = base64.b64encode(raw_bytes).decode("ascii")
+        return f"data:{mime};base64,{encoded}"
+    except OSError:
+        return None
+
+
+def _atomic_write_text(path: str, text: str) -> None:
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as file:
+            file.write(text)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
 
 
 def _clip_rag_query(text: str, limit: int = _RAG_QUERY_LIMIT) -> str:
@@ -123,6 +187,16 @@ def _build_rag_query(event: Any) -> str:
     return _clip_rag_query(_rag_text_from_value(event))
 
 
+def _has_meaningful_memory_query(text: str) -> bool:
+    message_texts = [single or double for single, double in _REPR_TEXT_RE.findall(text)]
+    if message_texts:
+        text = " ".join(message_texts)
+    elif "Message(segments=" in text:
+        return False
+    text = re.sub(r"(?:OneBot)?Image\([^)]*\)|\[图片\]", "", text)
+    return len(re.sub(r"[^\w\u4e00-\u9fff]+", "", text)) >= 2
+
+
 def _acquire_semaphore() -> asyncio.Semaphore | None:
     global _semaphore
     if _concurrency_limit <= 0:
@@ -137,11 +211,7 @@ def _load_profiles() -> dict[str, _AgentProfile]:
 
 
 def _save_profile_name_to_config(name: str) -> None:
-    with open("config.json", encoding="utf-8") as f:
-        cfg = json.load(f)
-    cfg.setdefault("others", {})["agent_profile"] = name
-    with open("config.json", "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    set_config_other("agent_profile", name)
 
 
 async def timer(interval: int, ev: asyncio.Event) -> None:
@@ -249,6 +319,7 @@ class AgentCore:
                 self.chat_tasks = json.load(f)
         except FileNotFoundError:
             pass
+        self._tasks_dirty = False
         # RAG 长期记忆(BGE 向量检索 + BM25 降级)
         from modules.AgentTools.memory_store import MemoryStore
 
@@ -262,6 +333,10 @@ class AgentCore:
         self._wakeup_pending = False
         self._notice_count = 0
         self._tool_loop_active = False
+        self._prompt_state: tuple[Any, ...] | None = None
+        self._multimodal_cache: OrderedDict[
+            int, tuple[str, list[tuple[Literal["text", "image"], str]] | None]
+        ] = OrderedDict()
         self._pending_profile_switch: tuple[str, _AgentProfile, str] | None = None
         self._pending_summary: str | None = None
         self._auto_summary_task: asyncio.Task[None] | None = None
@@ -273,6 +348,7 @@ class AgentCore:
         self._processing_started: float | None = None  # 当前处理轮开始时刻(monotonic)
         self._stop_ev: asyncio.Event | None = None  # 置位后当前处理轮立即中止
         self._apply_api_runtime(runtime, refresh_prompt=False)
+        self._prompt_state = self._current_prompt_state()
 
     # -- runtime 接口(供工具经 ToolContext.runtime 调用) --
 
@@ -627,7 +703,7 @@ class AgentCore:
         self._apply_profile_prompt(profile)
         await self.save()
         config.others["agent_profile"] = name  # 同步内存,使 _current_profile_name() 立即反映新值
-        _save_profile_name_to_config(name)
+        await asyncio.to_thread(_save_profile_name_to_config, name)
         logger.info(f"人设已切换为「{name}」(切换前上下文已自动总结)")
         return f"已切换到人设「{name}」,切换前的上下文已自动总结"
 
@@ -743,10 +819,12 @@ class AgentCore:
 
     async def task_add(self, content: str) -> str:
         self.chat_tasks.append(content)
+        self._tasks_dirty = True
         return f"index={len(self.chat_tasks) - 1}"
 
     async def task_remove(self, index: int) -> str:
         self.chat_tasks.pop(index)
+        self._tasks_dirty = True
         return str(self.chat_tasks)
 
     async def task_list(self) -> str:
@@ -771,6 +849,22 @@ class AgentCore:
         if current:
             turns.append(current)
         return turns
+
+    @staticmethod
+    def history_turn_count(history: list[Any]) -> int:
+        count = 0
+        in_turn = False
+        for raw in history:
+            if not isinstance(raw, dict) or raw.get("role") == "system":
+                continue
+            if raw.get("role") == "user":
+                if in_turn:
+                    count += 1
+                in_turn = True
+        return count + int(in_turn)
+
+    def turn_count(self) -> int:
+        return self.history_turn_count(self.history)
 
     async def context_list(self) -> str:
         if self.session_manager is None:
@@ -1233,15 +1327,12 @@ class AgentCore:
             del self.history[first_pending:]
 
     async def save(self) -> None:
-        os.makedirs("./temps", exist_ok=True)
-        snapshot = copy.deepcopy(self.history)
-
-        def _dump(path: str, obj: Any) -> None:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(obj, f, indent=2, ensure_ascii=False)
-
-        await asyncio.to_thread(_dump, self.history_path, snapshot)
-        await asyncio.to_thread(_dump, self.tasks_path, self.chat_tasks)
+        history_text = json.dumps(self.history, ensure_ascii=False, separators=(",", ":"))
+        await asyncio.to_thread(_atomic_write_text, self.history_path, history_text)
+        if self._tasks_dirty:
+            tasks_text = json.dumps(self.chat_tasks, ensure_ascii=False, indent=2)
+            await asyncio.to_thread(_atomic_write_text, self.tasks_path, tasks_text)
+            self._tasks_dirty = False
 
     # -- 工具状态刷新(禁用/启用后,主/子核心的 schema 与 system prompt 保持一致) --
 
@@ -1300,8 +1391,28 @@ class AgentCore:
             + _web_search_note(self.api_mode, self.web_search)
         )
 
+    def _current_prompt_state(self) -> tuple[Any, ...]:
+        profile_name = ""
+        profile_value: tuple[str, bool] | None = None
+        if self.role == "main":
+            profile_name = _current_profile_name()
+            profile = _load_profiles().get(profile_name) or _AgentProfile(ROLE_PROMPT)
+            profile_value = (profile.prompt, profile.inject_master)
+        return (
+            self.role,
+            self._api_fingerprint,
+            profile_name,
+            profile_value,
+            ToolRegistry._version,
+            self.session_key.value if self.session_key is not None else None,
+            hash(self._base_prompt),
+        )
+
     def _refresh_tools(self) -> None:
-        """重建 tools schema 与 system prompt,并写回 history 的第一条 system。"""
+        """仅当影响提示词的状态变化时重建 tools 与 system prompt。"""
+        state = self._current_prompt_state()
+        if state == self._prompt_state:
+            return
         self.tools = ToolRegistry.schema(role=self.role)
         self.system_prompt = self._build_system_prompt_for_role()
         new_content = self.system_prompt.replace("[ulist]", str(config.owner))
@@ -1311,6 +1422,7 @@ class AgentCore:
                 break
         else:
             self.history.insert(0, {"role": "system", "content": new_content})
+        self._prompt_state = state
 
     # -- 事件处理 --
 
@@ -1425,6 +1537,14 @@ class AgentCore:
         tool_choice: str = "auto",
     ) -> None:
         sem = _acquire_semaphore()
+        query_text = "" if event is None else _build_rag_query(event)
+        rag_context = ""
+        if query_text.strip() and self.memory.count() > 0 and _has_meaningful_memory_query(query_text):
+            try:
+                rag_context = await asyncio.to_thread(self.mem_retrieve, query_text, 7)
+                logger.debug(f"注入 RAG 记忆 {len(rag_context)} 字符")
+            except Exception:
+                rag_context = ""
         if sem is not None:
             await sem.acquire()
         self._sync_api_runtime()
@@ -1444,34 +1564,24 @@ class AgentCore:
         timed_out = False
         stopped = False
         ev_envelope: dict[str, Any] | None = None
-        if event is None:
-            query_text = ""
-        else:
-            if isinstance(event, str):
-                logger.info(event)
-                query_text = _build_rag_query(event)
-            else:
-                query_text = _build_rag_query(event)
+        if event is not None:
+            payload_text = event if isinstance(event, str) else json.dumps(event, ensure_ascii=False, default=str)
+            logger.info(payload_text)
             ev = AgentEvent(
                 type="message_batch",
                 scene_type=ev_type,
                 scene_id=scene_id,
-                payload=event if isinstance(event, str) else json.dumps(event, ensure_ascii=False, default=str),
+                payload=payload_text,
                 source=self.name,
             )
             ev_envelope = {"event": ev.to_dict(), "system_message": sys_msg}
         # RAG 自动注入:检索结果作为本轮 user 事件的一部分,保持在稳定历史前缀之后。
-        rag_context = ""
-        if query_text.strip():
-            try:
-                rag_context = await asyncio.to_thread(self.mem_retrieve, query_text, 7)
-                logger.debug(f"注入 RAG 记忆 {len(rag_context)} 字符")
-            except Exception:
-                rag_context = ""
         if ev_envelope is not None and rag_context:
             # 不截断检索结果;完整内容随 user 消息一起进入并持久化到 history。
             ev_envelope["retrieved_memory"] = rag_context
         ev_data = json.dumps(ev_envelope, ensure_ascii=False) if ev_envelope is not None else None
+        timer_wait = asyncio.create_task(timer_ev.wait())
+        stop_wait = asyncio.create_task(stop_ev.wait())
         try:
             while not timer_ev.is_set() and not stop_ev.is_set():
                 try:
@@ -1494,17 +1604,19 @@ class AgentCore:
                             tool_choice=tool_choice,
                         )
                     )
-                    while not task.done():
-                        if timer_ev.is_set():
+                    await asyncio.wait(
+                        {task, timer_wait, stop_wait},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if timer_ev.is_set():
+                        timed_out = True
+                        if not task.done():
                             task.cancel("请求超时")
-                            timed_out = True
-                            break
-                        if stop_ev.is_set():
+                    elif stop_ev.is_set():
+                        stopped = True
+                        if not task.done():
                             task.cancel("用户中止")
-                            stopped = True
-                            logger.info(f"{self.name} 处理已被用户中止，准备结束本轮")
-                            break
-                        await asyncio.sleep(0.01)
+                        logger.info(f"{self.name} 处理已被用户中止，准备结束本轮")
                     if (timed_out or stopped) and not task.done():
                         # 取消是异步投递的:先等它落地,让 _event_handler 内的历史修复跑完,
                         # 否则下面取 task.exception() 会因任务未结束而抛 InvalidStateError。
@@ -1562,6 +1674,13 @@ class AgentCore:
             self._stop_ev = None
             self._processing_started = None
             timer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await timer_task
+            for waiter in (timer_wait, stop_wait):
+                waiter.cancel()
+            for waiter in (timer_wait, stop_wait):
+                with contextlib.suppress(asyncio.CancelledError):
+                    await waiter
             if task is not None and not task.done():
                 task.cancel("外层处理结束")
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1606,6 +1725,7 @@ class AgentCore:
                 had_action = False
                 self._tool_loop_active = True
                 try:
+                    func_actions: list[tuple[dict[str, Any], dict[str, Any]]] = []
                     for act in actions:
                         if act["kind"] == "web_search":
                             items = act.get("data") or []
@@ -1622,8 +1742,6 @@ class AgentCore:
                             logger.info(f"WebSearch: {details or '(无详情)'}")
                             had_action = True
                             continue
-                        name = cast(str, act["name"])
-                        call_id = cast(str, act["call_id"])
                         try:
                             params = json.loads(cast(str, act["arguments"]))
                         except json.JSONDecodeError as e:
@@ -1633,15 +1751,44 @@ class AgentCore:
                                 data=data, ev_type=ev_type, scene_id=scene_id, ctx=ctx, tool_choice=tool_choice
                             )
                             return
+                        func_actions.append((act, params))
+
+                    async def dispatch_one(
+                        action: dict[str, Any],
+                        params: dict[str, Any],
+                    ) -> tuple[str, str, dict[str, Any], Any]:
+                        name = cast(str, action["name"])
+                        call_id = cast(str, action["call_id"])
                         try:
                             rs = await ToolRegistry.dispatch(name, params, ctx)
                         except Exception as e:
                             rs = repr(e)
+                        return name, call_id, params, rs
+
+                    def append_result(result: tuple[str, str, dict[str, Any], Any]) -> None:
+                        name, call_id, params, rs = result
                         logger.info(
                             f"已完成工具调用： {name}({', '.join([x + '=' + str(params[x]) for x in params])}) -> {rs}"
                         )
                         self.history.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": str(rs)})
-                        had_action = True
+
+                    if len(func_actions) > 1:
+                        all_parallel_safe = all(
+                            (reg := ToolRegistry._tools.get(cast(str, action["name"]))) is None or reg.parallel_safe
+                            for action, _ in func_actions
+                        )
+                    else:
+                        all_parallel_safe = False
+                    if all_parallel_safe:
+                        results = await asyncio.gather(
+                            *(dispatch_one(action, params) for action, params in func_actions)
+                        )
+                        for result in results:
+                            append_result(result)
+                    else:
+                        for action, params in func_actions:
+                            append_result(await dispatch_one(action, params))
+                    had_action = had_action or bool(func_actions)
                 finally:
                     # 当前 assistant 的所有 function_call 都补完 tool 输出后:
                     # 1) 应用延后的人设切换(切换前自动总结);
@@ -1683,16 +1830,17 @@ class AgentCore:
         QQ 等渠道的图片 URL 对第三方模型通常不可直接下载,统一由 bot 本地下载后
         以 data URI 交给模型;base64/本地文件直接转换。
         """
-        url = source
-        if url.startswith(("http://", "https://")):
-            return await self._download_image_data_uri(url)
+        cached = _cached_image_uri(source)
+        if cached is not None:
+            return cached
+        if source.startswith(("http://", "https://")):
+            result = await self._download_image_data_uri(source)
+            if result is not None:
+                _cache_image_uri(source, result)
+            return result
 
-        file = source
-        if file.startswith(("http://", "https://")):
-            return await self._download_image_data_uri(file)
-
-        if file.startswith("base64://"):
-            raw = file[len("base64://") :]
+        if source.startswith("base64://"):
+            raw = source[len("base64://") :]
             try:
                 import filetype
 
@@ -1701,31 +1849,20 @@ class AgentCore:
                 mime = guessed.mime if guessed is not None else "image/png"
             except Exception:
                 mime = "image/png"
-            return f"data:{mime};base64,{raw}"
+            result = f"data:{mime};base64,{raw}"
+            _cache_image_uri(source, result)
+            return result
 
-        path = file[7:] if file.startswith("file://") else file
+        path = source[7:] if source.startswith("file://") else source
         if path and os.path.isfile(path):
-            try:
-                import filetype
-
-                with open(path, "rb") as f:
-                    raw_bytes = f.read()
-                raw = base64.b64encode(raw_bytes).decode("ascii")
-                guessed = filetype.guess(raw_bytes)
-                mime = guessed.mime if guessed else "image/png"
-                return f"data:{mime};base64,{raw}"
-            except OSError:
-                return None
+            result = await asyncio.to_thread(_file_image_data_uri, path)
+            if result is not None:
+                _cache_image_uri(source, result)
+            return result
         return None
 
-    async def _multimodal_user_parts(self, content: Any) -> list[tuple[Literal["text", "image"], str]] | None:
-        """用户历史消息 → 协议无关的 text/image 内容。
-
-        开启 native_multimodal 且当前用户消息包含可读取图片时,返回协议无关的内容
-        列表;没有图片或结构不匹配时返回 None,由调用方保持原有字符串。
-        """
-        if not self.native_multimodal or not isinstance(content, str):
-            return None
+    @staticmethod
+    def _parse_multimodal_sources(content: str) -> list[tuple[Literal["text", "image"], str]] | None:
         try:
             wrapper = json.loads(content)
         except json.JSONDecodeError:
@@ -1748,17 +1885,65 @@ class AgentCore:
 
         parts: list[tuple[Literal["text", "image"], str]] = []
         image_count = 0
-        has_text = False
         for ev in batch:
             if not isinstance(ev, str):
                 continue
             text = ev.strip()
             if text:
                 parts.append(("text", text))
-                has_text = True
             for source in _REPR_IMAGE_RE.findall(ev):
                 if image_count >= 4:
                     break
+                parts.append(("image", source))
+                image_count += 1
+        return parts if image_count else None
+
+    def _cache_user_parts(
+        self,
+        message: dict[str, Any],
+        content: str,
+        parts: list[tuple[Literal["text", "image"], str]] | None,
+    ) -> None:
+        key = id(message)
+        self._multimodal_cache.pop(key, None)
+        self._multimodal_cache[key] = (content, parts)
+        while len(self._multimodal_cache) > _USER_PARTS_CACHE_LIMIT:
+            self._multimodal_cache.popitem(last=False)
+
+    async def _multimodal_user_parts(
+        self,
+        content: Any,
+        message: dict[str, Any] | None = None,
+    ) -> list[tuple[Literal["text", "image"], str]] | None:
+        """用户历史消息 → 协议无关的 text/image 内容。
+
+        开启 native_multimodal 且当前用户消息包含可读取图片时,返回协议无关的内容
+        列表;没有图片或结构不匹配时返回 None,由调用方保持原有字符串。
+        """
+        if not self.native_multimodal or not isinstance(content, str):
+            return None
+        cache_key: int | None = None
+        if message is not None:
+            if not hasattr(self, "_multimodal_cache"):
+                self._multimodal_cache = OrderedDict()
+            cache_key = id(message)
+            cached = self._multimodal_cache.get(cache_key)
+            if cached is not None and cached[0] is content:
+                self._multimodal_cache.move_to_end(cache_key)
+                return cached[1]
+        parsed = self._parse_multimodal_sources(content)
+        if message is not None:
+            self._cache_user_parts(message, content, parsed)
+        if parsed is None:
+            return None
+        parts: list[tuple[Literal["text", "image"], str]] = []
+        image_count = 0
+        has_text = any(kind == "text" for kind, _ in parsed)
+        for kind, value in parsed:
+            if kind == "text":
+                parts.append(("text", value))
+            else:
+                source = value
                 image_url = await self._image_source_to_url(source)
                 if image_url:
                     parts.append(("image", image_url))
@@ -1772,9 +1957,9 @@ class AgentCore:
             parts.insert(0, ("text", "用户发送了图片"))
         return parts
 
-    async def _chat_user_content(self, content: Any) -> Any:
+    async def _chat_user_content(self, content: Any, message: dict[str, Any] | None = None) -> Any:
         """用户历史消息 → Chat Completions content。"""
-        parts = await self._multimodal_user_parts(content)
+        parts = await self._multimodal_user_parts(content, message)
         if parts is None:
             return content
         return [
@@ -1782,9 +1967,9 @@ class AgentCore:
             for kind, value in parts
         ]
 
-    async def _responses_user_content(self, content: Any) -> Any:
+    async def _responses_user_content(self, content: Any, message: dict[str, Any] | None = None) -> Any:
         """用户历史消息 → Responses API content。"""
-        parts = await self._multimodal_user_parts(content)
+        parts = await self._multimodal_user_parts(content, message)
         if parts is None:
             return content
         return [
@@ -1855,7 +2040,7 @@ class AgentCore:
                     }
                 )
             elif role == "user":
-                out.append({"role": "user", "content": await self._chat_user_content(m.get("content", ""))})
+                out.append({"role": "user", "content": await self._chat_user_content(m.get("content", ""), m)})
             elif role == "system":
                 out.append({"role": "system", "content": m.get("content", "")})
         return out
@@ -1909,7 +2094,7 @@ class AgentCore:
                     {
                         "type": "message",
                         "role": "user",
-                        "content": await self._responses_user_content(m.get("content", "")),
+                        "content": await self._responses_user_content(m.get("content", ""), m),
                     }
                 )
             elif role == "tool":

@@ -9,6 +9,7 @@ import asyncio
 import base64
 import hashlib
 import os
+from collections import OrderedDict
 
 EXT_MIME = {
     ".jpg": "image/jpeg",
@@ -20,6 +21,34 @@ EXT_MIME = {
 }
 
 CACHE_DIR = "./temps/image_cache"
+_CACHE_EXTENSIONS = (
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".ico",
+    ".svg",
+    ".svg+xml",
+    ".x-icon",
+    ".avif",
+    ".heic",
+    ".bin",
+)
+_URI_CACHE_LIMIT = 32
+_URI_CACHE_MAX_CHARS = 32 * 1024 * 1024
+_URI_CACHE: OrderedDict[str, str] = OrderedDict()
+_URI_CACHE_CHARS = 0
+
+
+def _extension_for_mime(mime: str) -> str:
+    suffix = mime.split("/")[-1] if "/" in mime else ""
+    if suffix in {"", "svg+xml", "octet-stream"}:
+        return ".bin"
+    return f".{suffix}"
 
 
 def _path_for(url: str) -> str:
@@ -38,9 +67,14 @@ def _data_uri(path: str) -> str:
 
 async def load_or_download(url: str) -> str | None:
     """返回可直接放进 OpenAI image_url 的 data URI;失败返回 None。"""
+    cached = _cache_get(url)
+    if cached is not None:
+        return cached
     path = _path_for(url)
     try:
-        return await asyncio.to_thread(_read_existing, path)
+        data_uri = await asyncio.to_thread(_read_existing, path)
+        _cache_put(url, data_uri)
+        return data_uri
     except (OSError, ValueError):
         pass
     try:
@@ -56,26 +90,52 @@ async def load_or_download(url: str) -> str | None:
 
         guessed = filetype.guess(raw)
         mime = guessed.mime if guessed is not None else "image/png"
-        ext = "." + mime.split("/")[-1] if "/" in mime else ".bin"
+        ext = _extension_for_mime(mime)
         target = path + ext
         await asyncio.to_thread(_atomic_write, target, raw)
-        return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+        data_uri = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+        _cache_put(url, data_uri)
+        return data_uri
     except Exception:
         return None
 
 
 def _read_existing(path: str) -> str:
-    matches = [
-        os.path.join(CACHE_DIR, name)
-        for name in os.listdir(CACHE_DIR)
-        if os.path.splitext(name)[0] == os.path.basename(path)
-    ]
-    for m in matches:
+    for ext in _CACHE_EXTENSIONS:
+        candidate = path + ext
         try:
-            return _data_uri(m)
+            if os.path.isfile(candidate):
+                return _data_uri(candidate)
         except (OSError, ValueError):
             continue
     raise FileNotFoundError(path)
+
+
+def _cache_get(url: str) -> str | None:
+    item = _URI_CACHE.get(url)
+    if item is not None:
+        _URI_CACHE.move_to_end(url)
+    return item
+
+
+def _cache_put(url: str, data_uri: str) -> None:
+    global _URI_CACHE_CHARS
+    if len(data_uri) > _URI_CACHE_MAX_CHARS:
+        return
+    previous = _URI_CACHE.pop(url, None)
+    if previous is not None:
+        _URI_CACHE_CHARS -= len(previous)
+    _URI_CACHE[url] = data_uri
+    _URI_CACHE_CHARS += len(data_uri)
+    while len(_URI_CACHE) > _URI_CACHE_LIMIT or _URI_CACHE_CHARS > _URI_CACHE_MAX_CHARS:
+        _, removed = _URI_CACHE.popitem(last=False)
+        _URI_CACHE_CHARS -= len(removed)
+
+
+def clear_cache() -> None:
+    global _URI_CACHE_CHARS
+    _URI_CACHE.clear()
+    _URI_CACHE_CHARS = 0
 
 
 def _atomic_write(target: str, raw: bytes) -> None:

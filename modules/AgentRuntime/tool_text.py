@@ -6,6 +6,8 @@ from typing import Any
 
 from modules.AgentTools.registry import ToolRegistry
 
+_TOOLS_SECTION_CACHE: dict[str, tuple[int, str]] = {}
+
 
 def format_remain(secs: float) -> str:
     secs = max(0, int(secs))
@@ -19,6 +21,9 @@ def format_remain(secs: float) -> str:
 
 
 def build_tools_section(role: str = "main") -> str:
+    cached = _TOOLS_SECTION_CACHE.get(role)
+    if cached is not None and cached[0] == ToolRegistry._version:
+        return cached[1]
     lines: list[str] = []
     for tool in ToolRegistry.schema(role=role):
         function = tool["function"]
@@ -26,7 +31,9 @@ def build_tools_section(role: str = "main") -> str:
         params = function.get("parameters", {}).get("properties", {})
         args = ", ".join(params.keys())
         lines.append(f"- `{name}({args})` {function['description']}")
-    return "\n".join(lines)
+    result = "\n".join(lines)
+    _TOOLS_SECTION_CACHE[role] = (ToolRegistry._version, result)
+    return result
 
 
 def parse_duration_minutes(text: str) -> float | None:

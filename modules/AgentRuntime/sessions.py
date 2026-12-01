@@ -13,6 +13,7 @@ from hyperot import configurator, hyperogger
 from hyperot.v2 import ClientAPI, Message, Quote, Text
 
 from modules.AgentRuntime.api_profiles import ApiProfileManager
+from modules.AgentRuntime.config_io import set_config_other
 from modules.AgentRuntime.content_store import cleanup_all
 from modules.AgentRuntime.core import AgentCore
 from modules.AgentRuntime.models import (
@@ -36,16 +37,12 @@ def _load_profiles() -> dict[str, AgentProfile]:
 
 
 def _save_profile_name_to_config(name: str) -> None:
-    with open("config.json", encoding="utf-8") as f:
-        cfg = json.load(f)
-    cfg.setdefault("others", {})["agent_profile"] = name
-    with open("config.json", "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    set_config_other("agent_profile", name)
 
 
 class SessionManager:
     @staticmethod
-    def _sort_context(item: tuple[SessionKey, AgentCore]) -> str:
+    def _sort_context(item: tuple[SessionKey, tuple[int, int]]) -> str:
         return item[0].value
 
     def __init__(
@@ -169,17 +166,29 @@ class SessionManager:
         except (OSError, json.JSONDecodeError):
             logger.warning("迁移旧 Agent 全局历史失败: " + traceback.format_exc())
 
-    def _discover_contexts(self) -> None:
+    def _discover_contexts(self) -> dict[SessionKey, tuple[int, int]]:
+        stats: dict[SessionKey, tuple[int, int]] = {
+            key: (core.turn_count(), len(core.history)) for key, core in self.cores.items() if key.scene_type != "system"
+        }
         if not os.path.isdir(SESSIONS_PATH):
-            return
+            return stats
         for dirname in os.listdir(SESSIONS_PATH):
             match = re.fullmatch(r"(group|private)_(\d+)", dirname)
             if match is None:
                 continue
             scene_type = cast(Literal["group", "private"], match.group(1))
             key = SessionKey(scene_type, int(match.group(2)))
-            if key not in self.cores:
-                self.get_core(scene_type, key.scene_id)
+            if key in stats:
+                continue
+            history: list[Any]
+            try:
+                with open(os.path.join(key.directory, "history.json"), encoding="utf-8") as file:
+                    loaded = json.load(file)
+                history = loaded if isinstance(loaded, list) else []
+            except (OSError, json.JSONDecodeError):
+                history = []
+            stats[key] = (AgentCore.history_turn_count(history), len(history))
+        return stats
 
     def get_core(self, scene_type: Literal["group", "private"], scene_id: int) -> AgentCore:
         key = SessionKey(scene_type, scene_id)
@@ -198,16 +207,13 @@ class SessionManager:
         return self.get_core(key.scene_type, key.scene_id)
 
     async def list_contexts(self) -> str:
-        self._discover_contexts()
+        contexts = self._discover_contexts()
         lines = ["Main 上下文:"]
-        main_items = sorted(
-            ((key, core) for key, core in self.cores.items() if key.scene_type != "system"),
-            key=self._sort_context,
-        )
+        main_items = sorted(contexts.items(), key=self._sort_context)
         if not main_items:
             return "Main 上下文: (空)"
-        for key, core in main_items:
-            lines.append(f"- {key.value}: {len(core.history_turns())} 轮, {len(core.history)} 条历史")
+        for key, (turn_count, message_count) in main_items:
+            lines.append(f"- {key.value}: {turn_count} 轮, {message_count} 条历史")
         return "\n".join(lines)
 
     async def context_status(self, target: str) -> str:
@@ -217,7 +223,7 @@ class SessionManager:
             return repr(e)
         core = self.core_for_key(key)
         return (
-            f"上下文 {key.value}: {len(core.history_turns())} 轮, {len(core.history)} 条历史, "
+            f"上下文 {key.value}: {core.turn_count()} 轮, {len(core.history)} 条历史, "
             f"状态={'处理中' if core.working else '空闲'}"
         )
 
@@ -416,27 +422,36 @@ class SessionManager:
             return f"人设「{name}」不存在,可用: {', '.join(profiles.keys()) or '(无)'}"
         summary_enabled = bool(config.others.get("agent_profile_switch_summary", True))
         config.others["agent_profile"] = name
-        _save_profile_name_to_config(name)
+        await asyncio.to_thread(_save_profile_name_to_config, name)
         if summary_enabled:
             mark_profile_switch(name)
 
-        summarized = 0
-        for core in list(self.cores.values()):
-            if core.role != "main":
-                continue
-            await core._acquire_processing_slot()
-            try:
-                if summary_enabled:
-                    try:
-                        if await core._prepare_profile_switch_history():
-                            summarized += 1
-                    except Exception:
-                        logger.error(f"归档 {core.name} 的切换前上下文失败: " + traceback.format_exc())
-                core._apply_profile_prompt(profile)
-                core._refresh_tools()
-                await core.save()
-            finally:
-                await core._release_processing_slot()
+        summary_concurrency = max(1, int(config.others.get("agent_profile_summary_concurrency") or 3))
+        summary_semaphore = asyncio.Semaphore(summary_concurrency)
+
+        async def refresh_core(core: AgentCore) -> bool:
+            async with summary_semaphore:
+                await core._acquire_processing_slot()
+                try:
+                    summarized = False
+                    if summary_enabled:
+                        try:
+                            summarized = await core._prepare_profile_switch_history()
+                        except Exception:
+                            logger.error(f"归档 {core.name} 的切换前上下文失败: " + traceback.format_exc())
+                    core._apply_profile_prompt(profile)
+                    core._refresh_tools()
+                    await core.save()
+                    return summarized
+                finally:
+                    await core._release_processing_slot()
+
+        main_cores = [core for core in self.cores.values() if core.role == "main"]
+        results = await asyncio.gather(*(refresh_core(core) for core in main_cores), return_exceptions=True)
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            raise errors[0]
+        summarized = sum(1 for result in results if result is True)
         suffix = f"，已归档 {summarized} 个已加载上下文；未加载上下文将在下次使用时归档" if summary_enabled else ""
         return f"已切换到人设「{name}」并刷新全部 Main 上下文{suffix}"
 
@@ -448,8 +463,9 @@ class SessionManager:
         self_id: int | None = None,
         reply_message_id: str | None = None,
     ) -> str:
-        turns = self.core_for_key(target).history_turns()
-        if not turns:
+        core = self.core_for_key(target)
+        turn_count = core.turn_count()
+        if not turn_count:
             return f"上下文 {target.value} 暂无可总结内容"
         request_id = self._register_sys_request(
             "summarize_context",
@@ -469,7 +485,7 @@ class SessionManager:
                 "operation": "summarize_context",
                 "source": source.value,
                 "target": target.value,
-                "through_turn": len(turns),
+                "through_turn": turn_count,
                 "instruction": (
                     "分页调用 context_read 读取目标上下文截至 through_turn 的原始轮次，生成完整摘要，"
                     "调用 context_replace_summary 写回，然后调用 sys_ack(request_id, 结果说明) "

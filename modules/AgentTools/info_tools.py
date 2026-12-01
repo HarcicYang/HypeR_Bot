@@ -5,12 +5,25 @@ from typing import Any, cast
 
 from hyperot import configurator
 
+from modules.AgentRuntime.genai_client import get_genai_client
 from modules.AgentTools.registry import AgentToolBase, ToolContext, tool
 
 config = configurator.BotConfig.get("hyper-bot")
 
 # 图片识别使用的 Gemini 模型(config.others.gemini_model 可覆盖,默认最新的 Flash Lite)
 GEMINI_MODEL = cast(str, config.others.get("gemini_model") or "gemini-3.5-flash-lite")
+
+
+def _decode_qr(content: bytes) -> str | None:
+    import cv2
+    import numpy as np
+
+    img = cv2.imdecode(np.frombuffer(content, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    detector = cv2.QRCodeDetector()
+    data, _, _ = detector.detectAndDecode(img)
+    return data or None
 
 
 class InfoTools(AgentToolBase):
@@ -77,15 +90,9 @@ class InfoTools(AgentToolBase):
             resp = await httpx_get(url)
             content = resp.content
             # 1) 本地 OpenCV 解码
-            import cv2
-            import numpy as np
-
-            img = cv2.imdecode(np.frombuffer(content, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if img is not None:
-                detector = cv2.QRCodeDetector()
-                data, _, _ = detector.detectAndDecode(img)
-                if data:
-                    return f"二维码内容: {data}"
+            data = await asyncio.to_thread(_decode_qr, content)
+            if data:
+                return f"二维码内容: {data}"
             # 2) 视觉模型兜底
             vision = await _vision_qr(url)
             if vision:
@@ -107,7 +114,6 @@ class InfoTools(AgentToolBase):
             if not key:
                 return "（未配置图片识别：config.others.gemini_key 为空）"
             import filetype
-            from google import genai
             from google.genai import types as genai_types
             from hyperot.network import httpx_get
 
@@ -115,7 +121,7 @@ class InfoTools(AgentToolBase):
             content = resp.content
             guessed = filetype.guess(content)
             mime = "application/octet-stream" if guessed is None else guessed.mime
-            cli = genai.Client(api_key=key)
+            cli = get_genai_client(str(key))
             request = cast(
                 Any,
                 [
@@ -144,7 +150,6 @@ async def _vision_qr(url: str) -> str | None:
         from typing import Any, cast
 
         import filetype
-        from google import genai
         from google.genai import types as genai_types
         from hyperot.network import httpx_get
 
@@ -152,8 +157,9 @@ async def _vision_qr(url: str) -> str | None:
         content = resp.content
         guessed = filetype.guess(content)
         mime = "application/octet-stream" if guessed is None else guessed.mime
-        cli = genai.Client(api_key=key)
-        res = cli.models.generate_content(
+        cli = get_genai_client(str(key))
+        res = await asyncio.to_thread(
+            cli.models.generate_content,
             model=GEMINI_MODEL,
             contents=cast(
                 Any,

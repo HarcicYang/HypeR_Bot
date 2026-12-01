@@ -56,6 +56,7 @@ from modules.AgentRuntime.api_profiles import ApiProfile, ApiProfileError, ApiPr
 from modules.AgentRuntime.api_wizard import ApiProfileWizard as _ApiProfileWizard
 from modules.AgentRuntime.collector import Collector as _Collector
 from modules.AgentRuntime.collector import event_repr as _event_repr
+from modules.AgentRuntime.config_io import set_config_other
 from modules.AgentRuntime.core import AgentCore as _AgentCore
 from modules.AgentRuntime.models import PermGroup, SessionKey
 from modules.AgentRuntime.profiles import AgentProfile as _AgentProfile
@@ -264,11 +265,7 @@ def _load_profiles() -> dict[str, _AgentProfile]:
 
 def _save_profile_name_to_config(name: str) -> None:
     """把当前人设名写入 config.others.agent_profile(直接读写 config.json,同 _save_white)。"""
-    with open("config.json", encoding="utf-8") as f:
-        cfg = json.load(f)
-    cfg.setdefault("others", {})["agent_profile"] = name
-    with open("config.json", "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    set_config_other("agent_profile", name)
 
 
 def _current_profile() -> _AgentProfile:
@@ -466,6 +463,39 @@ class _Agent:
         if self.session_manager is not None and self.session_manager._cleanup_task is not None:
             self.session_manager._cleanup_task.cancel()
             self.session_manager._cleanup_task = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        from modules import browserless
+        from modules.AgentRuntime.core import clear_image_uri_cache
+        from modules.AgentRuntime.genai_client import aclose_genai_clients
+        from modules.AgentRuntime.image_cache import clear_cache
+        from modules.AgentRuntime.sticker_store import release_sticker_store
+        from modules.AgentTools import deepseek_web, github_tools, webpage_tools
+        from modules.AgentTools.memory_store import release_shared_model
+
+        closers = [
+            self.api_manager.aclose(),
+            browserless.aclose(),
+            deepseek_web.aclose(),
+            github_tools.aclose(),
+            webpage_tools.aclose(),
+            aclose_genai_clients(),
+        ]
+        clearers = (clear_cache, clear_image_uri_cache, release_shared_model, release_sticker_store)
+        loop.create_task(self._close_runtime_resources(closers, clearers))
+
+    async def _close_runtime_resources(
+        self,
+        closers: list[Any],
+        clearers: tuple[Any, ...],
+    ) -> None:
+        try:
+            await asyncio.gather(*closers, return_exceptions=True)
+        finally:
+            for clear in clearers:
+                clear()
 
     # -- 白名单 --
 
@@ -482,17 +512,12 @@ class _Agent:
         # 直接读写 config.json 而非 config.write():
         # cfgr 的 dump() 只写声明字段且类型在 [str,int,float,list,dict] 白名单内的键,
         # bool 类型的 log_use_nf 会被静默丢弃(导致日志 NerdFont 图标丢失)
-        with open("config.json", encoding="utf-8") as f:
-            cfg = json.load(f)
-        others = cfg.setdefault("others", {})
-        others["agent_white"] = {str(k): sorted(v) for k, v in _white.items()}
-        with open("config.json", "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        set_config_other("agent_white", {str(k): sorted(v) for k, v in _white.items()})
 
     async def apply_profile(self, name: str, core: _AgentCore) -> str:
         """命令侧人设切换；完成后刷新所有已加载 Main Context 的提示词。"""
         result = await core.switch_profile(name)
-        if self.session_manager is not None and result.startswith("已切换"):
+        if core.role != "system" and self.session_manager is not None and result.startswith("已切换"):
             for loaded in self.session_manager.cores.values():
                 if loaded.role == "main":
                     loaded._refresh_tools()
@@ -807,7 +832,7 @@ class _Agent:
             assert manager is not None
             core = manager.get_core(ev_type, scene_id)
             await core.event_handler(
-                event=json.dumps(batch, ensure_ascii=False),
+                event=batch,
                 ev_type=ev_type,
                 scene_id=scene_id,
                 perm_group=perm_group,
@@ -888,7 +913,7 @@ class _Agent:
             else:
                 white.discard(target_uid)
                 action = "关闭"
-            self._save_white()
+            await asyncio.to_thread(self._save_white)
             if target_uid == uid:
                 msg = f"已{action}本群内 Agent 对您的消息的自动处理"
             else:
@@ -1009,7 +1034,7 @@ class _Agent:
             if uid not in config.owner:
                 await self._reply(event, "仅主人可管理 Agent 工具")
                 return
-            await self._reply(event, ToolRegistry.enable_tool(name))
+            await self._reply(event, await asyncio.to_thread(ToolRegistry.enable_tool, name))
         elif sub == "func.dis":
             name = parts[2] if len(parts) > 2 else ""
             if name == "":
@@ -1036,7 +1061,7 @@ class _Agent:
             else:
                 minutes = None
                 duration_text = ""
-            await self._reply(event, ToolRegistry.disable_tool(name, minutes, duration_text))
+            await self._reply(event, await asyncio.to_thread(ToolRegistry.disable_tool, name, minutes, duration_text))
         else:
             # 帮助信息由 Helps 模块统一展示(.help Agent),不在本模块内自回复
             await self._reply(event, "未知的子命令。发送 .help Agent 查看模块帮助")

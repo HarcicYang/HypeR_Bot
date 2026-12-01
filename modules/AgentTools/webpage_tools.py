@@ -54,6 +54,29 @@ MAX_RENDER_WAIT_MS = 5_000
 RENDER_DIR = "./temps/agent_render"
 RENDER_TTL_SECONDS = 12 * 3600
 _render_cleanup_lock = threading.Lock()
+_CLIENT: httpx.AsyncClient | None = None
+
+
+def _client() -> httpx.AsyncClient:
+    global _CLIENT
+    if _CLIENT is None or _CLIENT.is_closed:
+        _CLIENT = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+    return _CLIENT
+
+
+async def aclose() -> None:
+    global _CLIENT
+    client = _CLIENT
+    _CLIENT = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
+
+
+@contextlib.asynccontextmanager
+async def _borrowed_client() -> Any:
+    yield _client()
 
 _HTML_CONTENT_TYPES = {
     "text/html",
@@ -422,10 +445,16 @@ async def _fetch_static(url: str) -> tuple[str, str] | None:
         "Accept": "text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.1",
     }
     try:
-        async with httpx.AsyncClient(headers=headers, timeout=DIRECT_TIMEOUT, follow_redirects=False) as client:
+        async with _borrowed_client() as client:
             for _ in range(MAX_REDIRECTS + 1):
                 await _check_public_url(current)
-                async with client.stream("GET", current) as response:
+                async with client.stream(
+                    "GET",
+                    current,
+                    headers=headers,
+                    timeout=DIRECT_TIMEOUT,
+                    follow_redirects=False,
+                ) as response:
                     if 300 <= response.status_code < 400:
                         location = response.headers.get("location")
                         if not location:

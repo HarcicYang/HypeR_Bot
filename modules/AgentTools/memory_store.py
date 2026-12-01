@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -34,6 +35,15 @@ DIM = 512
 
 _LOCK = threading.Lock()
 _LOGGER = logging.getLogger(__name__)
+_SHARED_MODEL: Any = None
+_MODEL_FAILED = False
+_MODEL_LOCK = threading.Lock()
+_EMBED_LOCK = threading.Lock()
+
+
+def release_shared_model() -> None:
+    global _SHARED_MODEL
+    _SHARED_MODEL = None
 
 
 RRF_K = 60  # RRF 融合阻尼常数
@@ -241,7 +251,7 @@ class MemoryStore:
         self._bm25_only = False
         self._next_id = 1
         self._mutations = 0  # entries 变更计数,驱动分词缓存失效
-        self._token_cache: tuple[int, list[set[str]]] | None = None
+        self._token_cache: tuple[int, list[set[str]], dict[str, int]] | None = None
         self._load()
         self._mutations += 1
 
@@ -300,28 +310,47 @@ class MemoryStore:
 
     def _ensure_model(self) -> bool:
         """懒加载 fastembed;失败置 BM25 降级。返回是否可用向量。"""
-        if self._model is not None:
+        global _MODEL_FAILED, _SHARED_MODEL
+        if _SHARED_MODEL is not None:
+            self._model = _SHARED_MODEL
+            self._bm25_only = False
             return True
         if self._bm25_only:
             return False
-        try:
-            from fastembed import TextEmbedding
-
-            self._model = TextEmbedding(MODEL_NAME)
-            list(self._model.embed(["预热"]))  # 触发模型下载/加载
-            return True
-        except Exception as e:
-            self._model = None
+        if _MODEL_FAILED:
             self._bm25_only = True
-            _LOGGER.warning("fastembed model unavailable; falling back to BM25: %r", e)
             return False
+        with _MODEL_LOCK:
+            if _SHARED_MODEL is not None:
+                self._model = _SHARED_MODEL
+                self._bm25_only = False
+                return True
+            if _MODEL_FAILED:
+                self._bm25_only = True
+                return False
+            try:
+                from fastembed import TextEmbedding
+
+                model = TextEmbedding(MODEL_NAME)
+                with _EMBED_LOCK:
+                    list(model.embed(["预热"]))  # 触发模型下载/加载
+                _SHARED_MODEL = model
+                self._model = model
+                return True
+            except Exception as e:
+                _MODEL_FAILED = True
+                self._model = None
+                self._bm25_only = True
+                _LOGGER.warning("fastembed model unavailable; falling back to BM25: %r", e)
+                return False
 
     def _embed(self, texts: list[str]) -> np.ndarray | None:
         """批量嵌入并 L2 归一化;失败返回 None。"""
         if not self._ensure_model():
             return None
         try:
-            vecs = np.vstack(list(self._model.embed(texts)))
+            with _EMBED_LOCK:
+                vecs = np.vstack(list(self._model.embed(texts)))
             norms = np.linalg.norm(vecs, axis=1, keepdims=True)
             norms[norms == 0] = 1
             return (vecs / norms).astype(np.float32)
@@ -341,7 +370,8 @@ class MemoryStore:
         if self._token_cache is not None and self._token_cache[0] == self._mutations:
             return self._token_cache[1]
         docs = [set(jieba.lcut(e["text"])) for e in self.entries]
-        self._token_cache = (self._mutations, docs)
+        document_frequency = Counter(token for document in docs for token in document)
+        self._token_cache = (self._mutations, docs, dict(document_frequency))
         return docs
 
     def _vector_ranking(self, text: str) -> list[int] | None:
@@ -364,7 +394,8 @@ class MemoryStore:
                 return []
             n = len(self.entries)
             docs = self._doc_tokens()
-            idf = {t: math.log(1 + n / (1 + sum(t in d for d in docs))) for t in q_tokens}
+            document_frequency = self._token_cache[2] if self._token_cache is not None else {}
+            idf = {t: math.log(1 + n / (1 + document_frequency.get(t, 0))) for t in q_tokens}
             scored: list[tuple[int, float]] = []
             for i, d in enumerate(docs):
                 s = sum(idf[t] for t in q_tokens if t in d)
@@ -419,7 +450,13 @@ class MemoryStore:
     # 增删查
     # ------------------------------------------------------------------ #
 
-    def add(self, text: str) -> int:
+    def _after_add_locked(self, entry: dict[str, Any]) -> None:
+        return
+
+    def _after_delete_locked(self, entry: dict[str, Any]) -> None:
+        return
+
+    def add(self, text: str, *, extra: dict[str, Any] | None = None) -> int:
         """添加一条记忆(重复文本直接返回原 id),返回条目 id。"""
         text = text.strip()
         if not text:
@@ -431,11 +468,16 @@ class MemoryStore:
             vec = self._embed([text])
             mem_id = self._next_id
             self._next_id += 1
-            self.entries.append({"id": mem_id, "text": text[:500], "ts": int(time.time())})
+            entry = {"id": mem_id, "text": text[:500], "ts": int(time.time())}
+            if extra:
+                entry.update(extra)
+            self.entries.append(entry)
+            self._after_add_locked(entry)
             if vec is not None:
                 self.vecs = vec if self.vecs is None else np.vstack([self.vecs, vec])
             while len(self.entries) > self.limit:
-                self.entries.pop(0)
+                removed = self.entries.pop(0)
+                self._after_delete_locked(removed)
                 if self.vecs is not None:
                     self.vecs = self.vecs[1:]
             self._persist()
@@ -448,6 +490,7 @@ class MemoryStore:
             for i, e in enumerate(self.entries):
                 if int(e.get("id", -1)) == mem_id:
                     self.entries.pop(i)
+                    self._after_delete_locked(e)
                     if self.vecs is not None:
                         self.vecs = np.delete(self.vecs, i, axis=0)
                     self._persist()
@@ -463,4 +506,4 @@ class MemoryStore:
 
     def is_ready(self) -> bool:
         """向量模型是否可用(False = 当前是 BM25 降级)。"""
-        return self._model is not None and not self._bm25_only
+        return not self._bm25_only and (self._model is not None or _SHARED_MODEL is not None)

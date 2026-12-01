@@ -14,6 +14,8 @@ from urllib.parse import urlparse
 
 from openai import AsyncOpenAI
 
+from modules.AgentRuntime.models import CONFIG_WRITE_LOCK
+
 API_PROFILES_PATH = "./api_profiles.json"
 CONFIG_PATH = "config.json"
 SCHEMA_VERSION = 1
@@ -335,15 +337,16 @@ class ApiProfileManager:
                 changed = True
         if not changed or not os.path.isfile(self.config_path):
             return
-        raw = _read_json(self.config_path)
-        raw_others = raw.get("others")
-        if isinstance(raw_others, dict):
-            for key in _LEGACY_CONFIG_KEYS:
-                raw_others.pop(key, None)
-        try:
-            _atomic_write_json(self.config_path, raw)
-        except OSError as exc:
-            raise ApiProfileError(f"清理旧 API 配置失败: {exc}") from exc
+        with CONFIG_WRITE_LOCK:
+            raw = _read_json(self.config_path)
+            raw_others = raw.get("others")
+            if isinstance(raw_others, dict):
+                for key in _LEGACY_CONFIG_KEYS:
+                    raw_others.pop(key, None)
+            try:
+                _atomic_write_json(self.config_path, raw)
+            except OSError as exc:
+                raise ApiProfileError(f"清理旧 API 配置失败: {exc}") from exc
 
     def _build_client(self, profile: ApiProfile) -> AsyncOpenAI:
         headers = dict(profile.headers)
@@ -378,7 +381,7 @@ class ApiProfileManager:
             previous = dict(self.profiles)
             self.profiles = {**self.profiles, profile.name: profile}
             try:
-                self._save()
+                await asyncio.to_thread(self._save)
             except ApiProfileError:
                 self.profiles = previous
                 raise
@@ -390,7 +393,7 @@ class ApiProfileManager:
             previous = dict(self.profiles)
             self.profiles = {**self.profiles, profile.name: profile}
             try:
-                self._save()
+                await asyncio.to_thread(self._save)
             except ApiProfileError:
                 self.profiles = previous
                 raise
@@ -401,7 +404,7 @@ class ApiProfileManager:
             previous = self.active_profile
             self.active_profile = profile.name
             try:
-                self._save()
+                await asyncio.to_thread(self._save)
             except ApiProfileError:
                 self.active_profile = previous
                 raise
@@ -414,7 +417,7 @@ class ApiProfileManager:
             previous = dict(self.profiles)
             self.profiles = {**self.profiles, updated.name: updated}
             try:
-                self._save()
+                await asyncio.to_thread(self._save)
             except ApiProfileError:
                 self.profiles = previous
                 raise
@@ -430,7 +433,7 @@ class ApiProfileManager:
             previous = dict(self.profiles)
             self.profiles = {key: value for key, value in self.profiles.items() if key != profile.name}
             try:
-                self._save()
+                await asyncio.to_thread(self._save)
             except ApiProfileError:
                 self.profiles = previous
                 raise
@@ -439,7 +442,7 @@ class ApiProfileManager:
 
     async def reload(self) -> None:
         async with self._lock:
-            loaded = self._load_current(self.profiles_path, self.config_path)
+            loaded = await asyncio.to_thread(self._load_current, self.profiles_path, self.config_path)
             self.profiles = loaded.profiles
             self.active_profile = loaded.active_profile
             valid_names = set(self.profiles)

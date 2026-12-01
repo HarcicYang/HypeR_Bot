@@ -1,6 +1,7 @@
 """Shared Agent runtime models and storage locations."""
 
 import dataclasses
+import threading
 import time
 from typing import Any, Literal, cast
 
@@ -9,6 +10,9 @@ TASKS_PATH = "./temps/agent_tasks.json"
 SESSIONS_PATH = "./temps/agent_sessions"
 SYSTEM_PATH = "./temps/agent_system"
 REPORT_TIMEOUT = 300
+
+# config.json 由多个模块直接读写；所有读改写路径共用此锁，避免互相覆盖。
+CONFIG_WRITE_LOCK = threading.RLock()
 
 # 事件场景与权限档位:AgentRuntime、AgentTools 与功能模块共用同一组字面量类型
 EvType = Literal["group", "private", "system", "nonmsg"]

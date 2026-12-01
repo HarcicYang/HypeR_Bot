@@ -5,6 +5,7 @@
 其余调用（撤回、禁言、raw 等）原样透传给真实 API。
 """
 
+import asyncio
 import os
 import shutil
 import time
@@ -35,7 +36,12 @@ def decode_message_event(data: dict[str, Any]) -> Event | None:
     return translate_event(data, _codec)
 
 
-def _preserve_image_files(segs: list[Any]) -> list[Any]:
+def _copy_image_file(src: str, dst: str) -> None:
+    os.makedirs(CaptureActions.CAPTURE_DIR, exist_ok=True)
+    shutil.copy2(src, dst)
+
+
+async def _preserve_image_files(segs: list[Any]) -> list[Any]:
     out: list[Any] = []
     for seg in segs:
         if isinstance(seg, dict) and seg.get("type") == "image":
@@ -45,12 +51,11 @@ def _preserve_image_files(segs: list[Any]) -> list[Any]:
                 src = file[len("file://") :]
                 if os.path.isfile(src):
                     try:
-                        os.makedirs(CaptureActions.CAPTURE_DIR, exist_ok=True)
                         dst = os.path.join(
                             CaptureActions.CAPTURE_DIR,
                             f"{int(time.time() * 1000)}_{os.path.basename(src)}",
                         )
-                        shutil.copy2(src, dst)
+                        await asyncio.to_thread(_copy_image_file, src, dst)
                         data = dict(data)
                         preserved = "file://" + os.path.abspath(dst).replace("\\", "/")
                         data["file"] = preserved
@@ -63,10 +68,10 @@ def _preserve_image_files(segs: list[Any]) -> list[Any]:
     return out
 
 
-def _segments_json(message: Any) -> list[Any]:
+async def _segments_json(message: Any) -> list[Any]:
     if isinstance(message, Message):
         try:
-            return _preserve_image_files(_codec.encode_segments(message))
+            return await _preserve_image_files(_codec.encode_segments(message))
         except TypeError:
             # 未注册的段类型无法编码：退化为整条文本，保证 Agent 工具不中断
             return [{"type": "text", "data": {"text": str(message)}}]
@@ -79,7 +84,7 @@ class _RecordingScene:
         self._sink = sink
 
     async def send(self, message: Message | str) -> SendResult:
-        self._sink.append({"message": _segments_json(message)})
+        self._sink.append({"message": await _segments_json(message)})
         return SendResult(message_id="0")
 
     def __getattr__(self, name: str) -> Any:
@@ -94,7 +99,7 @@ class _RecordingGroup:
         self._sink = sink
 
     async def send(self, message: Message | str) -> SendResult:
-        self._sink.append({"group_id": int(self._inner.group_id), "message": _segments_json(message)})
+        self._sink.append({"group_id": int(self._inner.group_id), "message": await _segments_json(message)})
         return SendResult(message_id="0")
 
     def __getattr__(self, name: str) -> Any:
@@ -109,7 +114,7 @@ class _RecordingUser:
         self._sink = sink
 
     async def send(self, message: Message | str) -> SendResult:
-        self._sink.append({"user_id": int(self._inner.user_id), "message": _segments_json(message)})
+        self._sink.append({"user_id": int(self._inner.user_id), "message": await _segments_json(message)})
         return SendResult(message_id="0")
 
     def __getattr__(self, name: str) -> Any:

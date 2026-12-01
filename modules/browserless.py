@@ -12,6 +12,24 @@ config = configurator.BotConfig.get("hyper-bot")
 
 DEFAULT_ENDPOINT = "https://production-sfo.browserless.io"
 SCREENSHOT_TIMEOUT = 60.0
+_CLIENT: httpx.AsyncClient | None = None
+
+
+def _client() -> httpx.AsyncClient:
+    global _CLIENT
+    if _CLIENT is None or _CLIENT.is_closed:
+        _CLIENT = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+    return _CLIENT
+
+
+async def aclose() -> None:
+    global _CLIENT
+    client = _CLIENT
+    _CLIENT = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 class BrowserlessError(RuntimeError):
@@ -29,16 +47,16 @@ async def _request_screenshot(payload: dict[str, Any], timeout: float) -> bytes:
 
     endpoint = str(config.others.get("browserless_endpoint") or DEFAULT_ENDPOINT).strip().rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                endpoint + "/screenshot",
-                params={"token": token},
-                headers={
-                    "Accept": "image/png,image/jpeg,image/webp",
-                    "Cache-Control": "no-cache",
-                },
-                json=payload,
-            )
+        response = await _client().post(
+            endpoint + "/screenshot",
+            params={"token": token},
+            headers={
+                "Accept": "image/png,image/jpeg,image/webp",
+                "Cache-Control": "no-cache",
+            },
+            json=payload,
+            timeout=timeout,
+        )
     except httpx.HTTPError as exc:
         raise BrowserlessError(f"请求失败: {type(exc).__name__}") from exc
 

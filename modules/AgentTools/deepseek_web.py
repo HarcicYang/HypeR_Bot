@@ -31,6 +31,24 @@ DEEPSEEK_MAX_ATTEMPTS = 2
 DEEPSEEK_RETRY_DELAY = 0.5
 DEEPSEEK_MAX_RETRY_DELAY = 2.0
 _RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+_CLIENT: httpx.AsyncClient | None = None
+
+
+def _client() -> httpx.AsyncClient:
+    global _CLIENT
+    if _CLIENT is None or _CLIENT.is_closed:
+        _CLIENT = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+    return _CLIENT
+
+
+async def aclose() -> None:
+    global _CLIENT
+    client = _CLIENT
+    _CLIENT = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 class DeepSeekWebUnavailable(RuntimeError):
@@ -152,8 +170,7 @@ async def _post(ctx: ToolContext, path: str, payload: dict[str, Any], timeout: f
     for attempt in range(DEEPSEEK_MAX_ATTEMPTS):
         response: httpx.Response | None = None
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.post(endpoint, headers=headers, json=payload)
+            response = await _client().post(endpoint, headers=headers, json=payload, timeout=timeout)
             if 200 <= response.status_code < 300:
                 try:
                     data = response.json()

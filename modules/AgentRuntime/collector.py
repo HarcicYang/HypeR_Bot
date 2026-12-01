@@ -1,7 +1,6 @@
 """Buffered QQ message and notice collection for Agent contexts."""
 
 import asyncio
-import json
 import math
 import time
 import traceback
@@ -215,7 +214,7 @@ class Collector:
             batch = list(self.buffer)
             try:
                 await core.event_handler(
-                    event=json.dumps(batch, ensure_ascii=False),
+                    event=batch,
                     ev_type="group" if self.stype == "grp" else "private",
                     scene_id=self.sid,
                     perm_group=self.perm_group,

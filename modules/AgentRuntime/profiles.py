@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import json
 import os
+import threading
 import time
 from typing import Any
 
@@ -12,6 +13,8 @@ from hyperot import configurator
 config = configurator.BotConfig.get("hyper-bot")
 PROFILES_PATH = "./profiles.json"
 PROFILE_SWITCH_PATH = "./temps/agent_profile_switch.json"
+_PROFILE_CACHE_LOCK = threading.Lock()
+_PROFILE_CACHE: tuple[str, tuple[int, int] | None, str, dict[str, "AgentProfile"]] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -38,11 +41,31 @@ def profile_to_value(profile: AgentProfile) -> dict[str, str | bool]:
 
 
 def save_profiles(profiles: dict[str, AgentProfile]) -> None:
-    with open(PROFILES_PATH, "w", encoding="utf-8") as f:
+    global _PROFILE_CACHE
+    tmp = PROFILES_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump({name: profile_to_value(p) for name, p in profiles.items()}, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, PROFILES_PATH)
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE = None
+
+
+def _profile_signature() -> tuple[int, int] | None:
+    try:
+        stat_result = os.stat(PROFILES_PATH)
+    except OSError:
+        return None
+    return stat_result.st_mtime_ns, stat_result.st_size
 
 
 def load_profiles(default_prompt: str) -> dict[str, AgentProfile]:
+    global _PROFILE_CACHE
+    path = os.path.abspath(PROFILES_PATH)
+    signature = _profile_signature()
+    with _PROFILE_CACHE_LOCK:
+        cached = _PROFILE_CACHE
+        if cached is not None and cached[0] == path and cached[1] == signature and cached[2] == default_prompt:
+            return dict(cached[3])
     try:
         with open(PROFILES_PATH, encoding="utf-8") as f:
             data = json.load(f)
@@ -51,13 +74,18 @@ def load_profiles(default_prompt: str) -> dict[str, AgentProfile]:
                 str(name): profile for name, value in data.items() if (profile := profile_from_value(value)) is not None
             }
             if profiles:
-                return profiles
+                with _PROFILE_CACHE_LOCK:
+                    _PROFILE_CACHE = (path, signature, default_prompt, profiles)
+                return dict(profiles)
     except (FileNotFoundError, json.JSONDecodeError):
         pass
     fallback = {"cat": AgentProfile(default_prompt)}
     with contextlib.suppress(OSError):
         save_profiles(fallback)
-    return fallback
+    signature = _profile_signature()
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE = (path, signature, default_prompt, fallback)
+    return dict(fallback)
 
 
 def current_profile_name() -> str:

@@ -4,7 +4,7 @@ from modules.AgentTools.registry import AgentToolBase, ToolContext, tool
 
 
 class SubAgentTools(AgentToolBase):
-    @tool(group="subagent")
+    @tool(group="subagent", parallel_safe=False)
     async def sub_create(self, ctx: ToolContext, name: str, prompt: str, scene_id: int, scene_type: str) -> str:
         """创建后台 SubAgent（上限 3 个）：指定名称、独立提示词与归属场景（scene_type 为 group 或 private，scene_id 为群号/QQ 号）。
 
@@ -13,7 +13,7 @@ class SubAgentTools(AgentToolBase):
         """
         return await ctx.runtime.sub_create(name, prompt, scene_id, scene_type, ctx.perm_group)
 
-    @tool(group="subagent")
+    @tool(group="subagent", parallel_safe=False)
     async def sub_destroy(self, ctx: ToolContext, sub_id: int) -> str:
         """销毁指定的 SubAgent，释放其占用的数量名额"""
         return await ctx.runtime.sub_destroy(sub_id)
@@ -28,7 +28,7 @@ class SubAgentTools(AgentToolBase):
         """查询单个 SubAgent 的状态（订阅场景、权限、历史消息数等）"""
         return await ctx.runtime.sub_status(sub_id)
 
-    @tool(release=True, group="subagent")
+    @tool(release=True, group="subagent", parallel_safe=False)
     async def sub_feed(self, ctx: ToolContext, sub_id: int, content: str) -> str:
         """向指定的 SubAgent 显式投喂一条消息，触发其后台处理；投喂后本轮处理结束，SubAgent 在后台独立运行，状态变化会自动通知"""
         return await ctx.runtime.sub_feed(sub_id, content, ctx.perm_group)
@@ -44,7 +44,7 @@ class SubAgentTools(AgentToolBase):
         """
         return await ctx.runtime.report(content, need_response)
 
-    @tool(group="subagent", sub_visible=False)
+    @tool(group="subagent", sub_visible=False, parallel_safe=False)
     async def sub_reply(self, ctx: ToolContext, report_id: str, content: str) -> str:
         """回复 SubAgent 的 report（report_id 来自 subagent_status 事件中的报告）；仅主 Agent 使用，回复内容将送达等待中的 SubAgent"""
         return await ctx.runtime.sub_reply(report_id, content)

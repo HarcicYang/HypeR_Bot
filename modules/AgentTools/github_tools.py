@@ -17,6 +17,24 @@ config = configurator.BotConfig.get("hyper-bot")
 
 API = "https://api.github.com"
 TIMEOUT = 10.0
+_CLIENT: httpx.AsyncClient | None = None
+
+
+def _client() -> httpx.AsyncClient:
+    global _CLIENT
+    if _CLIENT is None or _CLIENT.is_closed:
+        _CLIENT = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+    return _CLIENT
+
+
+async def aclose() -> None:
+    global _CLIENT
+    client = _CLIENT
+    _CLIENT = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 async def _gh_get(path: str, params: dict[str, Any] | None = None) -> tuple[int, Any]:
@@ -26,8 +44,7 @@ async def _gh_get(path: str, params: dict[str, Any] | None = None) -> tuple[int,
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            resp = await client.get(API + path, params=params, headers=headers)
+        resp = await _client().get(API + path, params=params, headers=headers, timeout=TIMEOUT)
         if resp.status_code != 200:
             if resp.status_code == 404:
                 return 404, "资源不存在"
