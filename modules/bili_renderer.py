@@ -1,13 +1,18 @@
 import asyncio
+import contextlib
 import os
 import platform
 import re
+import threading
+import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from io import BytesIO
-from typing import Any
+from typing import Any, cast
+from urllib.parse import urljoin
 
 import aiohttp
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 _Font = ImageFont.ImageFont | ImageFont.FreeTypeFont
 
@@ -24,7 +29,19 @@ else:
 _TWEMOJI_DIR = os.path.join(os.path.dirname(__file__), "..", "assets", "twemoji")
 _TWEMOJI_CDN = "https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/svg"
 _http_session: aiohttp.ClientSession | None = None
-_emoji_img_cache: dict[str, tuple[Image.Image, int]] = {}
+_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=15, connect=5)
+_BV_RE = re.compile(r"BV[a-zA-Z0-9]{10,12}")
+_EMOJI_CACHE_LIMIT = 256
+_BBOX_CACHE_LIMIT = 4096
+_CJK_WIDTH_CACHE_LIMIT = 64
+_FONT_CACHE_LIMIT = 32
+_emoji_img_cache: OrderedDict[str, tuple[Image.Image, int]] = OrderedDict()
+_cache_lock = threading.RLock()
+_font_local = threading.local()
+_gradient_ramp_cache: OrderedDict[int, Image.Image] = OrderedDict()
+_icon_cache: OrderedDict[tuple[str, int], Image.Image] = OrderedDict()
+_GRADIENT_CACHE_LIMIT = 16
+_ICON_CACHE_LIMIT = 32
 
 
 # -- SVG icon data from bili.html --
@@ -180,23 +197,13 @@ def _svg_def_to_image(defn: dict[str, Any], size: int) -> Image.Image:
             polygons.sort(key=_polygon_area, reverse=True)
             outer = polygons[0]
             draw.polygon(outer, fill=(255, 255, 255, 255))
-            px_map = img.load()
             for inner in polygons[1:]:
                 if len(inner) < 3:
                     continue
                 if _point_in_polygon(inner[0][0], inner[0][1], outer):
                     mask = Image.new("L", (size, size), 0)
                     ImageDraw.Draw(mask).polygon(inner, fill=255)
-                    mk = mask.load()
-                    if mk is None:
-                        continue
-                    px_map = img.load()
-                    if px_map is None:
-                        continue
-                    for y in range(size):
-                        for x in range(size):
-                            if mk[x, y]:
-                                px_map[x, y] = (0, 0, 0, 0)
+                    img.putalpha(ImageChops.subtract(img.getchannel("A"), mask))
                 else:
                     draw.polygon(inner, fill=(255, 255, 255, 255))
         else:
@@ -212,6 +219,22 @@ _ICON_LIKES = _svg_def_to_image(_SVG_LIKES, _ICON_SIZE)
 _ICON_COINS = _svg_def_to_image(_SVG_COINS, _ICON_SIZE)
 _ICON_FAVS = _svg_def_to_image(_SVG_FAVS, _ICON_SIZE)
 _ICON_MAP = {"views": _ICON_VIEWS, "likes": _ICON_LIKES, "coins": _ICON_COINS, "favs": _ICON_FAVS}
+
+
+def _scaled_icon(name: str, size: int) -> Image.Image:
+    key = (name, size)
+    with _cache_lock:
+        cached = _icon_cache.get(key)
+        if cached is not None:
+            _icon_cache.move_to_end(key)
+            return cached
+    icon = _ICON_MAP[name].resize((size, size), Image.Resampling.LANCZOS)
+    with _cache_lock:
+        _icon_cache[key] = icon
+        _icon_cache.move_to_end(key)
+        while len(_icon_cache) > _ICON_CACHE_LIMIT:
+            _icon_cache.popitem(last=False)
+    return icon
 
 
 # -- emoji rendering --
@@ -400,35 +423,78 @@ def _is_emoji(ch: str) -> bool:
 
 def _twemoji_svg(codepoint: str) -> bytes:
     path = os.path.join(_TWEMOJI_DIR, f"{codepoint}.svg")
-    if os.path.exists(path):
+    try:
         with open(path, "rb") as f:
             return f.read()
-    import urllib.request
-
-    url = f"{_TWEMOJI_CDN}/{codepoint}.svg"
-    try:
-        with urllib.request.urlopen(url, timeout=5) as resp:
-            data = resp.read()
-    except Exception:
-        return b""
-    try:
-        os.makedirs(_TWEMOJI_DIR, exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(data)
     except OSError:
-        # 只读目录或写入失败时仍可用本次下载的数据渲染
-        return data
-    return data
+        return b""
+
+
+def _emoji_codepoints(texts: list[str]) -> list[str]:
+    codepoints: list[str] = []
+    seen: set[str] = set()
+    for text in texts:
+        for ch in text:
+            if not _is_emoji(ch):
+                continue
+            codepoint = f"{ord(ch):x}"
+            if codepoint not in seen:
+                seen.add(codepoint)
+                codepoints.append(codepoint)
+    return codepoints
+
+
+def _write_cached_emoji(path: str, data: bytes) -> None:
+    os.makedirs(_TWEMOJI_DIR, exist_ok=True)
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+
+async def prefetch_emojis(texts: list[str]) -> None:
+    missing = [
+        codepoint
+        for codepoint in _emoji_codepoints(texts)
+        if not os.path.isfile(os.path.join(_TWEMOJI_DIR, f"{codepoint}.svg"))
+    ]
+    if not missing:
+        return
+    session = await _get_session()
+    semaphore = asyncio.Semaphore(6)
+
+    async def download(codepoint: str) -> None:
+        async with semaphore:
+            try:
+                async with session.get(f"{_TWEMOJI_CDN}/{codepoint}.svg") as response:
+                    if response.status != 200:
+                        return
+                    data = await response.read()
+            except (TimeoutError, aiohttp.ClientError, OSError):
+                return
+            if data:
+                path = os.path.join(_TWEMOJI_DIR, f"{codepoint}.svg")
+                with contextlib.suppress(OSError):
+                    await asyncio.to_thread(_write_cached_emoji, path, data)
+
+    await asyncio.gather(*(download(codepoint) for codepoint in missing))
 
 
 def _emoji_image(codepoint: str, size: int) -> tuple[Image.Image, int]:
     key = f"{codepoint}_{size}"
-    if key in _emoji_img_cache:
-        return _emoji_img_cache[key]
+    with _cache_lock:
+        cached = _emoji_img_cache.get(key)
+        if cached is not None:
+            _emoji_img_cache.move_to_end(key)
+            return cached
     svg_data = _twemoji_svg(codepoint)
     if not svg_data:
         empty = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        _emoji_img_cache[key] = (empty, 0)
+        _store_emoji_image(key, empty, 0)
         return empty, 0
     try:
         import cairosvg
@@ -436,17 +502,25 @@ def _emoji_image(codepoint: str, size: int) -> tuple[Image.Image, int]:
         png = cairosvg.svg2png(bytestring=svg_data, output_width=size, output_height=size)
     except (ImportError, OSError):
         empty = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        _emoji_img_cache[key] = (empty, 0)
+        _store_emoji_image(key, empty, 0)
         return empty, 0
     if png is None:
         empty = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        _emoji_img_cache[key] = (empty, 0)
+        _store_emoji_image(key, empty, 0)
         return empty, 0
     img = Image.open(BytesIO(png)).convert("RGBA")
     bbox = img.getbbox()
     content_w = bbox[2] - bbox[0] if bbox else size
-    _emoji_img_cache[key] = (img, content_w)
+    _store_emoji_image(key, img, content_w)
     return img, content_w
+
+
+def _store_emoji_image(key: str, image: Image.Image, content_w: int) -> None:
+    with _cache_lock:
+        _emoji_img_cache[key] = (image, content_w)
+        _emoji_img_cache.move_to_end(key)
+        while len(_emoji_img_cache) > _EMOJI_CACHE_LIMIT:
+            _emoji_img_cache.popitem(last=False)
 
 
 # -- rendering helpers --
@@ -457,10 +531,25 @@ def _scale(h: int, ratio: float) -> int:
 
 
 def _load_font(path: str, size: int) -> _Font:
+    cached_fonts = getattr(_font_local, "fonts", None)
+    if cached_fonts is None:
+        cache: OrderedDict[tuple[str, int], _Font] = OrderedDict()
+        _font_local.fonts = cache
+    else:
+        cache = cast(OrderedDict[tuple[str, int], _Font], cached_fonts)
+    key = (path, size)
+    cached = cache.get(key)
+    if cached is not None:
+        cache.move_to_end(key)
+        return cached
     try:
-        return ImageFont.truetype(path, size, index=0)
+        font: _Font = ImageFont.truetype(path, size, index=0)
     except OSError:
-        return ImageFont.load_default()
+        font = ImageFont.load_default()
+    cache[key] = font
+    while len(cache) > _FONT_CACHE_LIMIT:
+        cache.popitem(last=False)
+    return font
 
 
 def _wrap_units(text: str) -> list[str]:
@@ -480,34 +569,65 @@ def _wrap_units(text: str) -> list[str]:
     return units
 
 
-def _wrap_by_units(text: str, measure: Callable[[str], float], max_width: float) -> list[str]:
+def _wrap_by_units(
+    text: str,
+    measure: Callable[[str], float],
+    max_width: float,
+    max_lines: int | None = None,
+    unit_measure: Callable[[str], float] | None = None,
+) -> list[str]:
+    if max_lines is not None and max_lines <= 0:
+        return []
     lines: list[str] = []
     current = ""
-    for unit in _wrap_units(text):
-        if measure(current + unit) <= max_width:
-            current += unit
-            continue
+    current_w = 0.0
+
+    def unit_width(unit: str) -> float:
+        return unit_measure(unit) if unit_measure is not None else measure(unit)
+
+    def candidate_width(unit: str) -> float:
+        return current_w + unit_width(unit) if unit_measure is not None else measure(current + unit)
+
+    def take_line() -> bool:
+        nonlocal current, current_w
         if current:
             lines.append(current)
             current = ""
-        if measure(unit) <= max_width:
+            current_w = 0.0
+        return max_lines is not None and len(lines) >= max_lines
+
+    for unit in _wrap_units(text):
+        candidate_w = candidate_width(unit)
+        if candidate_w <= max_width:
+            current += unit
+            current_w = candidate_w
+            continue
+        if take_line():
+            return lines
+        unit_w = unit_width(unit)
+        if unit_w <= max_width:
             current = unit.lstrip(" ")
+            current_w = unit_width(current)
             continue
         for ch in unit:  # 单元自身超宽(如无空格长串)时退回逐字符断行
-            if measure(current + ch) <= max_width:
+            candidate_w = current_w + unit_width(ch) if unit_measure is not None else measure(current + ch)
+            if candidate_w <= max_width:
                 current += ch
+                current_w = candidate_w
             else:
-                lines.append(current)
+                if take_line():
+                    return lines
                 current = ch
-    if current:
+                current_w = unit_width(ch)
+    if current and (max_lines is None or len(lines) < max_lines):
         lines.append(current)
-    return lines
+    return lines[:max_lines] if max_lines is not None else lines
 
 
-def _wrap_text(text: str, font: _Font, max_width: float) -> list[str]:
+def _wrap_text(text: str, font: _Font, max_width: float, max_lines: int | None = None) -> list[str]:
     if not text:
         return []
-    return _wrap_by_units(text, font.getlength, max_width)
+    return _wrap_by_units(text, font.getlength, max_width, max_lines=max_lines)
 
 
 def _fmt_num(n: int) -> str:
@@ -519,17 +639,36 @@ def _fmt_num(n: int) -> str:
     return f"{int(val)}{units[magnitude]}" if val == int(val) else f"{val:.1f}{units[magnitude]}"
 
 
-def _gradient(w: int, h: int) -> Image.Image:
-    """底部黑色渐变遮罩:先纵向生成逐行连续的 alpha 梯度再横向拉伸,分段绘制会产生明显断层。"""
+def _gradient_ramp(grad_h: int) -> Image.Image:
+    with _cache_lock:
+        cached = _gradient_ramp_cache.get(grad_h)
+        if cached is not None:
+            _gradient_ramp_cache.move_to_end(grad_h)
+            return cached
+    ramp = Image.new("L", (1, grad_h))
+    ramp.putdata([round(255 * min((y / (grad_h - 1)) ** 1.5, 1.0) * 0.9) for y in range(grad_h)])
+    with _cache_lock:
+        _gradient_ramp_cache[grad_h] = ramp
+        _gradient_ramp_cache.move_to_end(grad_h)
+        while len(_gradient_ramp_cache) > _GRADIENT_CACHE_LIMIT:
+            _gradient_ramp_cache.popitem(last=False)
+    return ramp
+
+
+def _gradient_mask(w: int, h: int) -> tuple[int, Image.Image | None]:
     start = int(h * 0.5)
     grad_h = h - start
     if grad_h <= 1:
-        return Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    ramp = Image.new("L", (1, grad_h))
-    ramp.putdata([round(255 * min((y / (grad_h - 1)) ** 1.5, 1.0) * 0.9) for y in range(grad_h)])
-    alpha = ramp.resize((w, grad_h), Image.Resampling.BILINEAR)
+        return start, None
+    return start, _gradient_ramp(grad_h).resize((w, grad_h), Image.Resampling.BILINEAR)
+
+
+def _gradient(w: int, h: int) -> Image.Image:
+    """兼容入口；渲染热路径直接使用下半区 alpha mask。"""
+    start, alpha = _gradient_mask(w, h)
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    overlay.paste(Image.new("RGBA", (w, grad_h), (0, 0, 0, 255)), (0, start), alpha)
+    if alpha is not None:
+        overlay.paste((0, 0, 0, 255), (0, start, w, h), alpha)
     return overlay
 
 
@@ -629,24 +768,52 @@ def _draw_mixed(
         draw.text((round(gx), y), ch, fill=fill, font=font)
 
 
-_bbox_cache: dict[tuple[int, int], tuple[Any, ...]] = {}
-_cjk_char_w: dict[int, float] = {}
+_bbox_cache: OrderedDict[tuple[Any, str], tuple[Any, ...]] = OrderedDict()
+_cjk_char_w: OrderedDict[Any, float] = OrderedDict()
+
+
+def _font_key(font: _Font) -> Any:
+    path = getattr(font, "path", None)
+    size = getattr(font, "size", None)
+    if path is not None and size is not None:
+        return str(path), int(size)
+    try:
+        get_name = getattr(font, "getname", None)
+        return "default", str(get_name() if callable(get_name) else type(font).__name__)
+    except Exception:
+        return "default", type(font).__name__
 
 
 def _cached_bbox(font: _Font, ch: str) -> tuple[Any, ...]:
-    key = (id(font), ord(ch))
-    if key in _bbox_cache:
-        return _bbox_cache[key]
+    key = (_font_key(font), ch)
+    with _cache_lock:
+        cached = _bbox_cache.get(key)
+        if cached is not None:
+            _bbox_cache.move_to_end(key)
+            return cached
     bb = font.getbbox(ch)
-    _bbox_cache[key] = bb
+    with _cache_lock:
+        _bbox_cache[key] = bb
+        _bbox_cache.move_to_end(key)
+        while len(_bbox_cache) > _BBOX_CACHE_LIMIT:
+            _bbox_cache.popitem(last=False)
     return bb
 
 
 def _cjk_width(font: _Font) -> float:
-    key = id(font)
-    if key not in _cjk_char_w:
-        _cjk_char_w[key] = font.getbbox("测")[2] - font.getbbox("测")[0]
-    return _cjk_char_w[key]
+    key = _font_key(font)
+    with _cache_lock:
+        cached = _cjk_char_w.get(key)
+        if cached is not None:
+            _cjk_char_w.move_to_end(key)
+            return cached
+    width = font.getbbox("测")[2] - font.getbbox("测")[0]
+    with _cache_lock:
+        _cjk_char_w[key] = width
+        _cjk_char_w.move_to_end(key)
+        while len(_cjk_char_w) > _CJK_WIDTH_CACHE_LIMIT:
+            _cjk_char_w.popitem(last=False)
+    return width
 
 
 def _has_emoji(text: str) -> bool:
@@ -667,12 +834,24 @@ def _mixed_width(text: str, font: _Font, emoji_size: int) -> float:
     return w
 
 
-def _wrap_text_mixed(text: str, font: _Font, max_width: float, emoji_size: int) -> list[str]:
+def _wrap_text_mixed(
+    text: str,
+    font: _Font,
+    max_width: float,
+    emoji_size: int,
+    max_lines: int | None = None,
+) -> list[str]:
     if not text:
         return []
     if not _has_emoji(text):
-        return _wrap_text(text, font, max_width)
-    return _wrap_by_units(text, lambda s: _mixed_width(s, font, emoji_size), max_width)
+        return _wrap_text(text, font, max_width, max_lines=max_lines)
+    return _wrap_by_units(
+        text,
+        lambda s: _mixed_width(s, font, emoji_size),
+        max_width,
+        max_lines=max_lines,
+        unit_measure=lambda s: _mixed_width(s, font, emoji_size),
+    )
 
 
 # -- public API --
@@ -686,8 +865,43 @@ class BVideoException(Exception):
 async def _get_session() -> aiohttp.ClientSession:
     global _http_session
     if _http_session is None or _http_session.closed:
-        _http_session = aiohttp.ClientSession()
+        _http_session = aiohttp.ClientSession(
+            timeout=_HTTP_TIMEOUT,
+            connector=aiohttp.TCPConnector(limit=16),
+        )
     return _http_session
+
+
+async def aclose_session() -> None:
+    global _http_session
+    session = _http_session
+    _http_session = None
+    if session is not None and not session.closed:
+        await session.close()
+
+
+async def resolve_b23_bv(url: str) -> str | None:
+    session = await _get_session()
+    current = url
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; HypeRBot/1.0)"}
+    try:
+        for _ in range(4):
+            async with session.get(current, headers=headers, allow_redirects=False) as response:
+                location = response.headers.get("Location")
+                if 300 <= response.status < 400 and location:
+                    current = urljoin(current, location)
+                    match = _BV_RE.search(current)
+                    if match is not None:
+                        return match.group()
+                    continue
+                if response.status != 200:
+                    return None
+                text = await response.text()
+                match = _BV_RE.search(text)
+                return match.group() if match is not None else None
+    except (TimeoutError, aiohttp.ClientError, OSError):
+        return None
+    return None
 
 
 async def fetch_bytes(url: str) -> bytes:
@@ -732,9 +946,16 @@ async def video_info(bv: str) -> tuple[dict[str, Any], bool]:
 
 async def fetch_resources(data: dict[str, Any]) -> tuple[Image.Image, Image.Image]:
     # 封面取原图,不加 CDN 缩放后缀:渲染字号按封面高度等比缩放,低分辨率素材会导致整卡模糊
-    cover, avatar = await asyncio.gather(
+    owner = data.get("owner") or {}
+    texts = [
+        str(data.get("title") or ""),
+        str(owner.get("name") or ""),
+        str(data.get("desc") or "")[:4000],
+    ]
+    cover, avatar, _ = await asyncio.gather(
         open_from_url(data["pic"]),
-        open_from_url(data["owner"]["face"] + "@240w_240h_1c"),
+        open_from_url(str(owner["face"]) + "@240w_240h_1c"),
+        prefetch_emojis(texts),
     )
     return cover, avatar
 
@@ -747,8 +968,9 @@ def render(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> byt
 
     w, h = cover.size
     canvas = cover.convert("RGBA")
-    grad = _gradient(w, h)
-    canvas.paste(grad, (0, 0), grad)
+    grad_start, grad_alpha = _gradient_mask(w, h)
+    if grad_alpha is not None:
+        canvas.paste((0, 0, 0, 255), (0, grad_start, w, h), grad_alpha)
 
     pad_x = _scale(h, 0.05)
     pad_bottom = _scale(h, 0.04)
@@ -777,18 +999,19 @@ def render(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> byt
     bar_pad_x = _scale(h, 0.04)
     bar_pad_y = _scale(h, 0.016)
 
+    stat_values = [
+        ("views", plays),
+        ("likes", likes),
+        ("coins", coins),
+        ("favs", favs),
+    ]
     stat_parts = [
-        (_ICON_MAP["views"].resize((icon_h, icon_h), Image.Resampling.LANCZOS), plays),
-        (_ICON_MAP["likes"].resize((icon_h, icon_h), Image.Resampling.LANCZOS), likes),
-        (_ICON_MAP["coins"].resize((icon_h, icon_h), Image.Resampling.LANCZOS), coins),
-        (_ICON_MAP["favs"].resize((icon_h, icon_h), Image.Resampling.LANCZOS), favs),
+        (_scaled_icon(name, icon_h), value, draw.textbbox((0, 0), value, font=font_stat)) for name, value in stat_values
     ]
 
     item_widths: list[float] = []
-    for icon, val in stat_parts:
-        iw = icon.width
-        vw = draw.textbbox((0, 0), val, font=font_stat)[2]
-        item_widths.append(iw + icon_gap + vw)
+    for icon, _, value_bbox in stat_parts:
+        item_widths.append(icon.width + icon_gap + value_bbox[2])
 
     bar_w = bar_pad_x * 2 + sum(item_widths) + stat_gap * (len(stat_parts) - 1)
     bar_h = icon_h + bar_pad_y * 2
@@ -799,49 +1022,47 @@ def render(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> byt
 
     title_emoji_h = _scale(h, 0.09)
     title_max_w = w - pad_x * 2 - w * 0.42
-    title_lines = _wrap_text_mixed(title, font_title, title_max_w, title_emoji_h)[:2]
+    title_lines = _wrap_text_mixed(title, font_title, title_max_w, title_emoji_h, max_lines=2)
 
     desemoji_h = _scale(h, 0.028)
     desc_max_w = w * 0.38
     desc_lines: list[str] = []
     if desc:
-        desc_lines = _wrap_text_mixed(desc, font_desc, desc_max_w, desemoji_h)[:3]
-    desc_h = 0
+        desc_lines = _wrap_text_mixed(desc, font_desc, desc_max_w, desemoji_h, max_lines=3)
+    desc_metrics: list[tuple[str, float, int]] = []
     for line in desc_lines:
-        desc_h += max(draw.textbbox((0, 0), line, font=font_desc)[3], desemoji_h) + 2
+        line_w = _mixed_width(line, font_desc, desemoji_h)
+        line_h = max(draw.textbbox((0, 0), line, font=font_desc)[3], desemoji_h) + 2
+        desc_metrics.append((line, line_w, line_h))
+    desc_h = sum(line_h for _, _, line_h in desc_metrics)
 
     gap = _scale(h, 0.025)
     current_y = h - pad_bottom - desc_h
 
-    if desc_lines:
-        for line in desc_lines:
-            tw = _mixed_width(line, font_desc, desemoji_h)
-            lh = max(draw.textbbox((0, 0), line, font=font_desc)[3], desemoji_h) + 2
-            _draw_mixed(
-                draw,
-                (w - pad_x - tw, round(current_y)),
-                line,
-                fill=(255, 255, 255, 102),
-                font=font_desc,
-                emoji_size=desemoji_h,
-            )
-            current_y += lh
+    for line, line_w, line_h in desc_metrics:
+        _draw_mixed(
+            draw,
+            (w - pad_x - line_w, round(current_y)),
+            line,
+            fill=(255, 255, 255, 102),
+            font=font_desc,
+            emoji_size=desemoji_h,
+        )
+        current_y += line_h
 
     current_y -= gap
-    for line in reversed(title_lines):
-        current_y -= max(draw.textbbox((0, 0), line, font=font_title)[3], title_emoji_h) + 4
-    for line in title_lines:
+    title_metrics = [
+        (line, max(draw.textbbox((0, 0), line, font=font_title)[3], title_emoji_h) + 4) for line in title_lines
+    ]
+    title_start_y = current_y - sum(line_h for _, line_h in title_metrics)
+    current_y = title_start_y
+    for line, line_h in title_metrics:
         _draw_mixed(
             draw, (pad_x, round(current_y)), line, fill=(255, 255, 255), font=font_title, emoji_size=title_emoji_h
         )
-        current_y += max(draw.textbbox((0, 0), line, font=font_title)[3], title_emoji_h) + 4
+        current_y += line_h
 
-    current_y = (
-        current_y
-        - sum(max(draw.textbbox((0, 0), ln, font=font_title)[3], title_emoji_h) + 4 for ln in title_lines)
-        - gap
-    )
-    bar_y = current_y - bar_h
+    bar_y = title_start_y - gap - bar_h
 
     bar = Image.new("RGBA", (bar_w, bar_h), (0, 0, 0, 0))
     bar_draw = ImageDraw.Draw(bar)
@@ -850,11 +1071,10 @@ def render(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> byt
     canvas.paste(bar, (pad_x, bar_y), bar)
 
     cursor_x = pad_x + bar_pad_x
-    for icon, val in stat_parts:
+    for icon, val, bbox in stat_parts:
         icon_y = bar_y + (bar_h - icon.height) // 2
         canvas.paste(icon, (round(cursor_x), icon_y), icon)
         cursor_x += icon.width + icon_gap
-        bbox = draw.textbbox((0, 0), val, font=font_stat)
         val_h = bbox[3] - bbox[1]
         val_y = bar_y + (bar_h - val_h) // 2 - bbox[1]
         _draw_mixed(draw, (cursor_x, val_y), val, (255, 255, 255), font_stat, emoji_size=0)

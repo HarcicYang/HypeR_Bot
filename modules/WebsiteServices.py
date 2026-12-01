@@ -1,11 +1,12 @@
-import json
+import asyncio
+import contextlib
 import os
 import re
 import threading
 import time
 import uuid
+from typing import Any
 
-from hyperot.network import httpx_get
 from hyperot.v2 import Image as ImageSegment
 from hyperot.v2 import Message, SceneType
 from hyperot.v2.events import *
@@ -14,34 +15,19 @@ from PIL import Image
 from typing_extensions import override
 
 import ModuleClass
-from modules.bili_renderer import fetch_resources, render, video_info
+from modules.bili_renderer import aclose_session, fetch_resources, render, resolve_b23_bv, video_info
 from modules.browserless import screenshot_url
 from modules.file_utils import file_url
 
 
-async def get_bv(text: str):
+async def get_bv(text: str) -> list[str] | None:
     bv_pattern = r"BV[a-zA-Z0-9]{10,12}"
-    bv_list = []
+    bv_list = re.findall(bv_pattern, text)
     if "b23.tv" in text:
-        pa = r"https:\/\/b23\.tv\/[a-zA-Z0-9\-_]+"
-        urls = re.findall(pa, text)
-        if not len(urls):
-            return None
-        else:
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/80.0.3987.149 Safari/537.36"
-            }
-            for i in urls:
-                response = await httpx_get(i, headers=headers)
-                m = re.search(bv_pattern, response.text)
-                if m is None:
-                    continue
-                bv = m.group()
-                bv_list.append(bv)
-    else:
-        bv = re.findall(bv_pattern, text)
-        bv_list += bv
-    return bv_list or None
+        urls = list(dict.fromkeys(re.findall(r"https?://b23\.tv/[a-zA-Z0-9\-_]+", text)))
+        resolved = await asyncio.gather(*(resolve_b23_bv(url) for url in urls))
+        bv_list.extend(bv for bv in resolved if bv is not None)
+    return list(dict.fromkeys(bv_list)) or None
 
 
 # 频率限制：同一聊天会话内，同一项目（GitHub 仓库 / B站视频）5 分钟内只解析一次。
@@ -51,7 +37,9 @@ _LAST_PARSED: dict[tuple[int, str], float] = {}
 
 # 磁盘临时文件（bili_*.jpg / web_*.png 等）只保留 12 小时。
 _TEMP_MAX_AGE_SECONDS = 12 * 3600
+_TEMP_CLEANUP_INTERVAL_SECONDS = 300
 _temp_cleanup_lock = threading.Lock()
+_last_temp_cleanup: float | None = None
 
 
 def _cleanup_stale_temps() -> None:
@@ -74,6 +62,54 @@ def _cleanup_stale_temps() -> None:
                 continue
     finally:
         _temp_cleanup_lock.release()
+
+
+def _claim_temp_cleanup(now: float | None = None) -> bool:
+    global _last_temp_cleanup
+    now = time.monotonic() if now is None else now
+    with _temp_cleanup_lock:
+        if _last_temp_cleanup is not None and now - _last_temp_cleanup < _TEMP_CLEANUP_INTERVAL_SECONDS:
+            return False
+        _last_temp_cleanup = now
+        return True
+
+
+async def _maybe_cleanup_stale_temps() -> None:
+    if _claim_temp_cleanup():
+        await asyncio.to_thread(_cleanup_stale_temps)
+
+
+def _event_message_text(event: Any) -> str:
+    message = getattr(event, "message", "")
+    parts = [str(message)]
+    try:
+        if len(message) and isinstance(message[0], OneBotJson):
+            parts.append(str(message[0].payload))
+    except (AttributeError, IndexError, TypeError):
+        pass
+    return "\n".join(parts)
+
+
+def _is_relevant_message_text(text: str) -> bool:
+    return "BV" in text or "b23.tv" in text or "github.com/" in text
+
+
+def _write_bili_image(jpeg_bytes: bytes, bv: str) -> str:
+    os.makedirs("./temps", exist_ok=True)
+    path = f"./temps/bili_{bv}_{uuid.uuid4().hex[:8]}.jpg"
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "wb") as file:
+            file.write(jpeg_bytes)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+    return path
+
+
+def _render_bili_to_file(data: dict[str, Any], cover: Image.Image, avatar: Image.Image, bv: str) -> str:
+    return _write_bili_image(render(data, cover, avatar), bv)
 
 
 def _rate_limited(session: int | None, project: str) -> bool:
@@ -212,6 +248,14 @@ class GitHubView:
         return Image.open(await self._get(url))
 
 
+def unload() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    loop.create_task(aclose_session())
+
+
 @ModuleClass.ModuleRegister.register(MessageReceivedEvent)
 class Module(ModuleClass.Module[MessageReceivedEvent]):
     @override
@@ -225,44 +269,58 @@ class Module(ModuleClass.Module[MessageReceivedEvent]):
         )
 
     @override
+    @staticmethod
+    def filter(event: Any, allowed: list[Any]) -> bool:
+        if not any(isinstance(event, item) for item in allowed):
+            return False
+        return _is_relevant_message_text(_event_message_text(event))
+
+    @override
     async def handle(self):
-        _cleanup_stale_temps()
-        session = int(self.event.scene_id) if self.event.scene_type == SceneType.GROUP else int(self.event.user_id or 0)
-        try:
-            if len(self.event.message) != 0 and isinstance(self.event.message[0], OneBotJson):
-                json_data = json.loads(self.event.message[0].payload)
-                bv_id = await get_bv(text=str(json_data))
-            else:
-                bv_id = await get_bv(text=str(self.event.message))
-        except AttributeError:
+        search_text = _event_message_text(self.event)
+        if not _is_relevant_message_text(search_text):
             return
+        await _maybe_cleanup_stale_temps()
+        session = int(self.event.scene_id) if self.event.scene_type == SceneType.GROUP else int(self.event.user_id or 0)
+        bv_id = await get_bv(text=search_text)
 
         if bv_id:
-            for i in bv_id:
-                if _rate_limited(session, f"bili:{i}"):
+            bili_semaphore = asyncio.Semaphore(3)
+
+            async def prepare_bili(bv: str) -> tuple[str, dict[str, Any], str] | None:
+                if _rate_limited(session, f"bili:{bv}"):
+                    return None
+                async with bili_semaphore:
+                    try:
+                        data, ok = await video_info(bv=bv)
+                        if not ok:
+                            ModuleClass.logger.warning(f"解析B站视频 {bv} 失败,跳过: {data.get('title', '')}")
+                            return None
+                        cover, avatar = await fetch_resources(data)
+                        path = await asyncio.to_thread(_render_bili_to_file, data, cover, avatar, bv)
+                        return bv, data, path
+                    except Exception as e:
+                        import traceback as _tb
+
+                        ModuleClass.logger.error(f"渲染B站视频 {bv} 失败: {e}\n{_tb.format_exc()}")
+                        return None
+
+            prepared = await asyncio.gather(*(prepare_bili(bv) for bv in dict.fromkeys(bv_id)))
+            for item in prepared:
+                if item is None:
                     continue
+                bv, data, path = item
                 try:
-                    data, ok = await video_info(bv=i)
-                    if not ok:
-                        ModuleClass.logger.warning(f"解析B站视频 {i} 失败,跳过: {data.get('title', '')}")
-                        continue
-                    cover, avatar = await fetch_resources(data)
-                    jpeg_bytes = render(data, cover, avatar)
-                    path = f"./temps/bili_{i}.jpg"
-                    with open(path, "wb") as f:
-                        f.write(jpeg_bytes)
                     await self.api.scene(self.event.scene_type, self.event.scene_id).send(
                         Message(ImageSegment(source=file_url(path), alt=data.get("title", "")))
                     )
-                    _mark_parsed(session, f"bili:{i}")
+                    _mark_parsed(session, f"bili:{bv}")
                 except Exception as e:
-                    import traceback as _tb
-
-                    ModuleClass.logger.error(f"渲染B站视频 {i} 失败: {e}\n{_tb.format_exc()}")
+                    ModuleClass.logger.error(f"发送B站视频 {bv} 失败: {e}")
 
         pa = r"(http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+\b)"
         try:
-            urls = re.findall(pa, str(self.event.message))
+            urls = re.findall(pa, search_text)
             for i in urls:
                 if "github.com/" in i:
                     ghv = GitHubView()

@@ -1,0 +1,387 @@
+import asyncio
+import contextlib
+import os
+import tempfile
+import time
+import unittest
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, Mock, patch
+
+from cfgr.manager import Serializers
+from hyperot import configurator
+from PIL import Image, ImageChops, ImageDraw, ImageStat
+from typing_extensions import override
+
+try:
+    configurator.BotConfig.get("hyper-bot")
+except KeyError:
+    configurator.BotConfig.load_from("config.json", Serializers.JSON, "hyper-bot")
+
+from hyperot.v2 import Message, SceneType, Text  # noqa: E402
+from hyperot.v2.events import MessageReceivedEvent  # noqa: E402
+
+from modules import WebsiteServices as website_module  # noqa: E402
+from modules import bili_renderer as renderer_module  # noqa: E402
+from modules.bili_renderer import render  # noqa: E402
+
+FIXTURE_PATH = Path(__file__).with_name("fixtures") / "bili_render_baseline.jpg"
+
+
+def make_render_inputs() -> tuple[dict[str, Any], Image.Image, Image.Image]:
+    cover = Image.new("RGB", (1920, 1080))
+    cover_draw = ImageDraw.Draw(cover)
+    for y in range(cover.height):
+        cover_draw.line((0, y, cover.width, y), fill=(20 + y % 120, 70 + y % 90, 140 + y % 70))
+    cover_draw.rectangle((110, 120, 1810, 760), fill=(32, 76, 118))
+    cover_draw.ellipse((760, 240, 1160, 640), fill=(235, 145, 64))
+
+    avatar = Image.new("RGB", (240, 240), (225, 110, 76))
+    avatar_draw = ImageDraw.Draw(avatar)
+    avatar_draw.ellipse((30, 30, 210, 210), fill=(255, 220, 180))
+
+    description_prefix = "这是长简介的中英混排 Mixed English content 2026，包含标点、数字与测试文本。\n"
+    description = (description_prefix * 100)[:1998] + "👑⚠"
+    assert len(description) == 2000
+    info: dict[str, Any] = {
+        "title": "【中文 English 2026】Bilibili 卡片性能测试 👑",
+        "owner": {"name": "测试 UP 主 ⚠"},
+        "desc": description,
+        "stat": {
+            "view": 1_234_567,
+            "like": 98_765,
+            "coin": 54_321,
+            "favorite": 12_345,
+        },
+    }
+    return info, cover, avatar
+
+
+def make_event(text: str) -> Mock:
+    event = Mock(spec=MessageReceivedEvent)
+    event.scene_type = SceneType.GROUP
+    event.scene_id = "12345"
+    event.user_id = "67890"
+    event.message = Message(Text(text=text))
+    return event
+
+
+def clear_render_caches() -> None:
+    renderer_module._emoji_img_cache.clear()
+    renderer_module._bbox_cache.clear()
+    renderer_module._cjk_char_w.clear()
+    renderer_module._gradient_ramp_cache.clear()
+    renderer_module._icon_cache.clear()
+    fonts = getattr(renderer_module._font_local, "fonts", None)
+    if fonts is not None:
+        fonts.clear()
+
+
+class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
+    @override
+    def setUp(self) -> None:
+        website_module._LAST_PARSED.clear()
+
+    async def test_visual_baseline_matches_reference(self) -> None:
+        info, cover, avatar = make_render_inputs()
+        with patch("urllib.request.urlopen", side_effect=AssertionError("render must not use network")):
+            jpeg = render(info, cover, avatar)
+
+        opened = Image.open(BytesIO(jpeg))
+        self.assertEqual(opened.format, "JPEG")
+        image = opened.convert("RGB")
+        self.assertEqual(image.size, (1920, 1080))
+        reference = Image.open(FIXTURE_PATH).convert("RGB")
+        self.assertEqual(reference.size, image.size)
+
+        diff = ImageChops.difference(reference, image)
+        mean_diff = sum(ImageStat.Stat(diff).mean) / 3
+        self.assertLess(mean_diff, 0.5, f"视觉参考平均像素差 {mean_diff:.4f}")
+
+        plain = dict(info)
+        plain["title"] = "纯文本标题 English title 2026"
+        plain["owner"] = {"name": "Plain UP"}
+        plain["desc"] = ("纯中文简介，没有 emoji。Mixed text 123.\n" * 50)[:2000]
+        plain_output = render(plain, cover, avatar)
+        self.assertEqual(Image.open(BytesIO(plain_output)).size, (1920, 1080))
+
+    async def test_render_benchmark_and_bounded_truncation(self) -> None:
+        info, cover, avatar = make_render_inputs()
+        clear_render_caches()
+        started = time.perf_counter()
+        cold_output = render(info, cover.copy(), avatar.copy())
+        cold_elapsed = time.perf_counter() - started
+        self.assertTrue(cold_output.startswith(b"\xff\xd8"))
+
+        started = time.perf_counter()
+        render(info, cover.copy(), avatar.copy())
+        single_elapsed = time.perf_counter() - started
+
+        started = time.perf_counter()
+        for _ in range(10):
+            render(info, cover.copy(), avatar.copy())
+        ten_elapsed = time.perf_counter() - started
+
+        self.assertLess(cold_elapsed, 1.5, f"冷启动渲染耗时 {cold_elapsed:.3f}s")
+        self.assertLess(single_elapsed, 0.8, f"单次渲染耗时 {single_elapsed:.3f}s")
+        self.assertLess(ten_elapsed, 6.0, f"连续 10 次渲染耗时 {ten_elapsed:.3f}s")
+
+    async def test_gradient_mask_matches_legacy_opaque_pixels(self) -> None:
+        width, height = 320, 180
+        base = Image.new("RGBA", (width, height))
+        pixels = base.load()
+        assert pixels is not None
+        for y in range(height):
+            for x in range(width):
+                pixels[x, y] = (x % 255, y % 255, (x + y) % 255, 255)
+
+        start = int(height * 0.5)
+        grad_h = height - start
+        ramp = Image.new("L", (1, grad_h))
+        ramp.putdata([round(255 * min((y / (grad_h - 1)) ** 1.5, 1.0) * 0.9) for y in range(grad_h)])
+        alpha = ramp.resize((width, grad_h), Image.Resampling.BILINEAR)
+        legacy_gradient = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        legacy_gradient.paste((0, 0, 0, 255), (0, start, width, height), alpha)
+        legacy = base.copy()
+        legacy.paste(legacy_gradient, (0, 0), legacy_gradient)
+
+        mask_start, mask = renderer_module._gradient_mask(width, height)
+        assert mask is not None
+        current = base.copy()
+        current.paste((0, 0, 0, 255), (0, mask_start, width, height), mask)
+
+        diff = ImageChops.difference(legacy.convert("RGB"), current.convert("RGB"))
+        self.assertIsNone(diff.getbbox())
+
+    async def test_website_bilibili_render_does_not_block_event_loop(self) -> None:
+        info, cover, avatar = make_render_inputs()
+        jpeg = render(info, cover, avatar)
+        api = Mock()
+        scene = Mock()
+        scene.send = AsyncMock()
+        api.scene.return_value = scene
+        client = Mock()
+        client.api = api
+        event = make_event("https://www.bilibili.com/video/BV1xx411c7mD")
+        module = website_module.Module(client, event)
+
+        def slow_render(*_args: Any, **_kwargs: Any) -> bytes:
+            time.sleep(0.12)
+            return jpeg
+
+        lags: list[float] = []
+
+        async def heartbeat() -> None:
+            loop = asyncio.get_running_loop()
+            while True:
+                started = loop.time()
+                await asyncio.sleep(0.01)
+                lags.append(loop.time() - started - 0.01)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            os.makedirs(os.path.join(temp_dir, "temps"), exist_ok=True)
+            with (
+                contextlib.chdir(temp_dir),
+                patch.object(website_module, "_cleanup_stale_temps", Mock()),
+                patch.object(website_module, "get_bv", AsyncMock(return_value=["BV1xx411c7mD"])),
+                patch.object(website_module, "video_info", AsyncMock(return_value=(info, True))),
+                patch.object(website_module, "fetch_resources", AsyncMock(return_value=(cover, avatar))),
+                patch.object(website_module, "render", side_effect=slow_render),
+                patch.object(website_module, "_rate_limited", return_value=False),
+                patch.object(website_module, "_mark_parsed", Mock()),
+            ):
+                heartbeat_task = asyncio.create_task(heartbeat())
+                await asyncio.sleep(0.02)
+                await module.handle()
+                await asyncio.sleep(0.02)
+                heartbeat_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await heartbeat_task
+
+        max_lag = max(lags or [0.0])
+        self.assertLess(max_lag, 0.05, f"渲染期间事件循环最大延迟 {max_lag * 1000:.1f}ms")
+
+    async def test_irrelevant_message_filter_skips_temp_cleanup(self) -> None:
+        irrelevant = make_event("普通水群消息，没有链接")
+        relevant = make_event("看看 https://www.bilibili.com/video/BV1xx411c7mD")
+        with (
+            patch.object(website_module, "_cleanup_stale_temps") as cleanup,
+            patch.object(website_module.os, "listdir") as listdir,
+        ):
+            self.assertFalse(website_module.Module.filter(irrelevant, [MessageReceivedEvent]))
+            cleanup.assert_not_called()
+            listdir.assert_not_called()
+        self.assertTrue(website_module.Module.filter(relevant, [MessageReceivedEvent]))
+        self.assertTrue(website_module.Module.filter(make_event("https://b23.tv/abc"), [MessageReceivedEvent]))
+        self.assertTrue(
+            website_module.Module.filter(make_event("https://github.com/owner/repo"), [MessageReceivedEvent])
+        )
+
+    async def test_temp_cleanup_is_throttled(self) -> None:
+        with patch.object(website_module, "_last_temp_cleanup", None):
+            self.assertTrue(website_module._claim_temp_cleanup(1000))
+            self.assertFalse(website_module._claim_temp_cleanup(1100))
+            self.assertTrue(website_module._claim_temp_cleanup(1301))
+
+    async def test_prefetch_emojis_uses_shared_session_and_disk_cache(self) -> None:
+        calls: list[str] = []
+
+        class FakeResponse:
+            status = 200
+
+            async def __aenter__(self) -> "FakeResponse":
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                return None
+
+            async def read(self) -> bytes:
+                return b"<svg>emoji</svg>"
+
+        class FakeSession:
+            closed = False
+
+            def get(self, url: str, **_kwargs: Any) -> FakeResponse:
+                calls.append(url)
+                return FakeResponse()
+
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(renderer_module, "_TWEMOJI_DIR", temp_dir),
+            patch.object(renderer_module, "_get_session", AsyncMock(return_value=FakeSession())),
+        ):
+            await renderer_module.prefetch_emojis(["😀😀", "纯文本"])
+            cached = Path(temp_dir, "1f600.svg").read_bytes()
+
+        self.assertEqual(calls, ["https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/svg/1f600.svg"])
+        self.assertEqual(cached, b"<svg>emoji</svg>")
+
+    async def test_wrap_cache_keys_and_bbox_are_thread_local_and_size_aware(self) -> None:
+        large = renderer_module._load_font(renderer_module.FONT_REGULAR, 60)
+        large_again = renderer_module._load_font(renderer_module.FONT_REGULAR, 60)
+        small = renderer_module._load_font(renderer_module.FONT_REGULAR, 24)
+        self.assertIs(large, large_again)
+        self.assertNotEqual(
+            renderer_module._cached_bbox(large, "测"),
+            renderer_module._cached_bbox(small, "测"),
+        )
+
+        text = "测" * 2000 + "👑"
+        with patch.object(renderer_module, "_mixed_width", wraps=renderer_module._mixed_width) as measure:
+            lines = renderer_module._wrap_text_mixed(text, small, 240, 24, max_lines=3)
+        self.assertLessEqual(len(lines), 3)
+        self.assertLess(measure.call_count, 400)
+
+    async def test_render_caches_are_thread_safe_and_bounded(self) -> None:
+        info, cover, avatar = make_render_inputs()
+        expected = render(info, cover, avatar)
+        outputs = await asyncio.gather(
+            *(asyncio.to_thread(render, info, cover.copy(), avatar.copy()) for _ in range(4))
+        )
+
+        expected_image = Image.open(BytesIO(expected)).convert("RGB")
+        for output in outputs:
+            image = Image.open(BytesIO(output)).convert("RGB")
+            diff = ImageChops.difference(expected_image, image)
+            self.assertIsNone(diff.getbbox())
+        self.assertLessEqual(len(renderer_module._emoji_img_cache), renderer_module._EMOJI_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._bbox_cache), renderer_module._BBOX_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._gradient_ramp_cache), renderer_module._GRADIENT_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._icon_cache), renderer_module._ICON_CACHE_LIMIT)
+
+    async def test_http_session_has_timeout_and_unload_closes_it(self) -> None:
+        fake_session = Mock()
+        fake_session.closed = False
+        fake_session.close = AsyncMock()
+        old_session = renderer_module._http_session
+        try:
+            with (
+                patch.object(renderer_module, "_http_session", None),
+                patch.object(renderer_module.aiohttp, "ClientSession", return_value=fake_session) as factory,
+                patch.object(renderer_module.aiohttp, "TCPConnector") as connector,
+            ):
+                first = await renderer_module._get_session()
+                second = await renderer_module._get_session()
+                self.assertIs(first, second)
+                factory.assert_called_once()
+                timeout = factory.call_args.kwargs["timeout"]
+                self.assertEqual((timeout.total, timeout.connect), (15, 5))
+                connector.assert_called_once_with(limit=16)
+                await renderer_module.aclose_session()
+                fake_session.close.assert_awaited_once()
+
+            with patch.object(website_module, "aclose_session", AsyncMock()) as close_session:
+                website_module.unload()
+                await asyncio.sleep(0)
+            close_session.assert_awaited_once()
+        finally:
+            renderer_module._http_session = old_session
+
+    async def test_shortlinks_resolve_concurrently_and_are_deduplicated(self) -> None:
+        active = 0
+        max_active = 0
+
+        async def resolve(url: str) -> str:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return "BV1xx411c7mD" if url.endswith("one") else "BV1yy411c7mE"
+
+        text = "https://b23.tv/one https://b23.tv/two https://b23.tv/one"
+        with patch.object(website_module, "resolve_b23_bv", side_effect=resolve) as resolver:
+            result = await website_module.get_bv(text)
+
+        self.assertEqual(result, ["BV1xx411c7mD", "BV1yy411c7mE"])
+        self.assertEqual(resolver.await_count, 2)
+        self.assertEqual(max_active, 2)
+
+    async def test_multiple_bv_videos_prepare_concurrently(self) -> None:
+        info, cover, avatar = make_render_inputs()
+        jpeg = render(info, cover, avatar)
+        api = Mock()
+        scene = Mock()
+        scene.send = AsyncMock()
+        api.scene.return_value = scene
+        client = Mock()
+        client.api = api
+        event = make_event("BV1xx411c7mD BV1yy411c7mE")
+        module = website_module.Module(client, event)
+        active = 0
+        max_active = 0
+
+        async def video_info(bv: str) -> tuple[dict[str, Any], bool]:
+            del bv
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.03)
+            active -= 1
+            return info, True
+
+        def slow_render(*_args: Any, **_kwargs: Any) -> bytes:
+            time.sleep(0.03)
+            return jpeg
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            os.makedirs(os.path.join(temp_dir, "temps"), exist_ok=True)
+            with (
+                contextlib.chdir(temp_dir),
+                patch.object(website_module, "_cleanup_stale_temps", Mock()),
+                patch.object(website_module, "get_bv", AsyncMock(return_value=["BV1xx411c7mD", "BV1yy411c7mE"])),
+                patch.object(website_module, "video_info", side_effect=video_info),
+                patch.object(website_module, "fetch_resources", AsyncMock(return_value=(cover, avatar))),
+                patch.object(website_module, "render", side_effect=slow_render),
+                patch.object(website_module, "_rate_limited", return_value=False),
+                patch.object(website_module, "_mark_parsed", Mock()),
+            ):
+                await module.handle()
+
+        self.assertEqual(max_active, 2)
+        self.assertEqual(scene.send.await_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
