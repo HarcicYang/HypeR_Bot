@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import json
 import os
 import re
 import threading
@@ -84,8 +85,8 @@ def _event_message_text(event: Any) -> str:
     parts = [str(message)]
     try:
         if len(message) and isinstance(message[0], OneBotJson):
-            parts.append(str(message[0].payload))
-    except (AttributeError, IndexError, TypeError):
+            parts.append(str(json.loads(message[0].payload)))
+    except (AttributeError, IndexError, TypeError, json.JSONDecodeError):
         pass
     return "\n".join(parts)
 
