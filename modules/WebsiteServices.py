@@ -17,7 +17,7 @@ from PIL import Image
 from typing_extensions import override
 
 import ModuleClass
-from modules.bili_renderer import aclose_session, fetch_resources, render, resolve_b23_bv, video_info
+from modules.bili_renderer import aclose_session, fetch_resources, render, render_to_file, resolve_b23_bv, video_info
 from modules.browserless import screenshot_url
 from modules.file_utils import file_url
 
@@ -161,7 +161,17 @@ def _write_bili_image(jpeg_bytes: bytes, bv: str) -> str:
     return path
 
 
+def _bili_image_path(bv: str) -> str:
+    os.makedirs("./temps", exist_ok=True)
+    return f"./temps/bili_{bv}_{uuid.uuid4().hex[:8]}.jpg"
+
+
+_DEFAULT_RENDER = render
+
+
 def _render_bili_to_file(data: dict[str, Any], cover: Image.Image, avatar: Image.Image, bv: str) -> str:
+    if render is _DEFAULT_RENDER:
+        return render_to_file(data, cover, avatar, _bili_image_path(bv))
     return _write_bili_image(render(data, cover, avatar), bv)
 
 

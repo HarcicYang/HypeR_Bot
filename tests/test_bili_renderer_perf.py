@@ -81,6 +81,9 @@ def clear_render_caches() -> None:
     renderer_module._bbox_cache.clear()
     renderer_module._cjk_char_w.clear()
     renderer_module._gradient_ramp_cache.clear()
+    renderer_module._gradient_mask_cache.clear()
+    renderer_module._avatar_mask_cache.clear()
+    renderer_module._bar_mask_cache.clear()
     renderer_module._icon_cache.clear()
     renderer_module._base_icons.clear()
     fonts = getattr(renderer_module._font_local, "fonts", None)
@@ -139,6 +142,38 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(cold_elapsed, 1.5, f"冷启动渲染耗时 {cold_elapsed:.3f}s")
         self.assertLess(single_elapsed, 0.8, f"单次渲染耗时 {single_elapsed:.3f}s")
         self.assertLess(ten_elapsed, 6.0, f"连续 10 次渲染耗时 {ten_elapsed:.3f}s")
+
+    async def test_render_does_not_mutate_source_images(self) -> None:
+        info, cover, avatar = make_render_inputs()
+        cover_before = cover.tobytes()
+        avatar_before = avatar.tobytes()
+        render(info, cover, avatar)
+        self.assertEqual(cover.tobytes(), cover_before)
+        self.assertEqual(avatar.tobytes(), avatar_before)
+
+    async def test_render_to_file_matches_in_memory_render(self) -> None:
+        info, cover, avatar = make_render_inputs()
+        expected = render(info, cover, avatar)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "card.jpg")
+            result = renderer_module.render_to_file(info, cover, avatar, path)
+            self.assertEqual(result, path)
+            self.assertEqual(Path(path).read_bytes(), expected)
+
+    async def test_new_masks_are_cached_and_bounded(self) -> None:
+        clear_render_caches()
+        first_start, first_mask = renderer_module._gradient_mask(320, 180)
+        second_start, second_mask = renderer_module._gradient_mask(320, 180)
+        self.assertEqual(first_start, second_start)
+        self.assertIs(first_mask, second_mask)
+        for width in range(300, 340):
+            renderer_module._gradient_mask(width, 180)
+        for size in range(16, 48):
+            renderer_module._circle_mask(size)
+            renderer_module._stat_bar_mask(size, 12)
+        self.assertLessEqual(len(renderer_module._gradient_mask_cache), renderer_module._GRADIENT_MASK_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._avatar_mask_cache), renderer_module._AVATAR_MASK_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._bar_mask_cache), renderer_module._BAR_MASK_CACHE_LIMIT)
 
     async def test_gradient_mask_matches_legacy_opaque_pixels(self) -> None:
         width, height = 320, 180
@@ -378,6 +413,12 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(renderer_module._emoji_img_cache), renderer_module._EMOJI_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._bbox_cache), renderer_module._BBOX_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._gradient_ramp_cache), renderer_module._GRADIENT_CACHE_LIMIT)
+        self.assertLessEqual(
+            len(renderer_module._gradient_mask_cache),
+            renderer_module._GRADIENT_MASK_CACHE_LIMIT,
+        )
+        self.assertLessEqual(len(renderer_module._avatar_mask_cache), renderer_module._AVATAR_MASK_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._bar_mask_cache), renderer_module._BAR_MASK_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._icon_cache), renderer_module._ICON_CACHE_LIMIT)
 
     async def test_http_session_has_timeout_and_unload_closes_it(self) -> None:

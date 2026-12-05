@@ -43,7 +43,13 @@ _icon_cache: OrderedDict[tuple[str, int], Image.Image] = OrderedDict()
 _GRADIENT_CACHE_LIMIT = 16
 _ICON_CACHE_LIMIT = 32
 _BASE_ICON_CACHE_LIMIT = 4
+_GRADIENT_MASK_CACHE_LIMIT = 6
+_AVATAR_MASK_CACHE_LIMIT = 16
+_BAR_MASK_CACHE_LIMIT = 16
 _base_icons: dict[str, Image.Image] = {}
+_gradient_mask_cache: OrderedDict[tuple[int, int], tuple[int, Image.Image | None]] = OrderedDict()
+_avatar_mask_cache: OrderedDict[int, Image.Image] = OrderedDict()
+_bar_mask_cache: OrderedDict[tuple[int, int], Image.Image] = OrderedDict()
 _SVG_TOKEN_RE = re.compile(r"[MmZzLlHhVvCcSsQqTtAa]|[\d.eE+-]+")
 _SVG_NUM_RE = re.compile(r"^[\d.eE+-]+$")
 
@@ -667,11 +673,24 @@ def _gradient_ramp(grad_h: int) -> Image.Image:
 
 
 def _gradient_mask(w: int, h: int) -> tuple[int, Image.Image | None]:
+    key = (w, h)
+    with _cache_lock:
+        cached = _gradient_mask_cache.get(key)
+        if cached is not None:
+            _gradient_mask_cache.move_to_end(key)
+            return cached
     start = int(h * 0.5)
     grad_h = h - start
     if grad_h <= 1:
-        return start, None
-    return start, _gradient_ramp(grad_h).resize((w, grad_h), Image.Resampling.BILINEAR)
+        result = (start, None)
+    else:
+        result = (start, _gradient_ramp(grad_h).resize((w, grad_h), Image.Resampling.BILINEAR))
+    with _cache_lock:
+        _gradient_mask_cache[key] = result
+        _gradient_mask_cache.move_to_end(key)
+        while len(_gradient_mask_cache) > _GRADIENT_MASK_CACHE_LIMIT:
+            _gradient_mask_cache.popitem(last=False)
+    return result
 
 
 def _gradient(w: int, h: int) -> Image.Image:
@@ -683,13 +702,66 @@ def _gradient(w: int, h: int) -> Image.Image:
     return overlay
 
 
-def _circle_avatar(avatar: Image.Image, target_size: int) -> Image.Image:
-    avatar = avatar.resize((target_size, target_size), Image.Resampling.LANCZOS)
+def _circle_mask(target_size: int) -> Image.Image:
+    with _cache_lock:
+        cached = _avatar_mask_cache.get(target_size)
+        if cached is not None:
+            _avatar_mask_cache.move_to_end(target_size)
+            return cached
     mask = Image.new("L", (target_size, target_size), 0)
     ImageDraw.Draw(mask).ellipse((0, 0, target_size, target_size), fill=255)
+    with _cache_lock:
+        _avatar_mask_cache[target_size] = mask
+        _avatar_mask_cache.move_to_end(target_size)
+        while len(_avatar_mask_cache) > _AVATAR_MASK_CACHE_LIMIT:
+            _avatar_mask_cache.popitem(last=False)
+    return mask
+
+
+def _paste_circle_avatar(
+    canvas: Image.Image,
+    avatar: Image.Image,
+    xy: tuple[int, int],
+    target_size: int,
+) -> None:
+    mask = _circle_mask(target_size)
+    if avatar.mode == "RGB":
+        resized = avatar.resize((target_size, target_size), Image.Resampling.LANCZOS)
+        canvas.paste(resized, xy, mask)
+        return
+    rgba = avatar.convert("RGBA").resize((target_size, target_size), Image.Resampling.LANCZOS)
+    combined = ImageChops.multiply(rgba.getchannel("A"), mask)
+    canvas.paste(rgba, xy, combined)
+
+
+def _circle_avatar(avatar: Image.Image, target_size: int) -> Image.Image:
+    avatar = avatar.resize((target_size, target_size), Image.Resampling.LANCZOS)
+    mask = _circle_mask(target_size)
     result = Image.new("RGBA", (target_size, target_size), (0, 0, 0, 0))
     result.paste(avatar, (0, 0), mask)
     return result
+
+
+def _stat_bar_mask(bar_w: int, bar_h: int) -> Image.Image:
+    key = (bar_w, bar_h)
+    with _cache_lock:
+        cached = _bar_mask_cache.get(key)
+        if cached is not None:
+            _bar_mask_cache.move_to_end(key)
+            return cached
+    mask = Image.new("L", (bar_w, bar_h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        (0, 0, bar_w - 1, bar_h - 1),
+        radius=round(bar_h / 2),
+        fill=30,
+    )
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=1))
+    with _cache_lock:
+        _bar_mask_cache[key] = mask
+        _bar_mask_cache.move_to_end(key)
+        while len(_bar_mask_cache) > _BAR_MASK_CACHE_LIMIT:
+            _bar_mask_cache.popitem(last=False)
+    return mask
 
 
 _SHADOW_ALPHA = 170
@@ -711,9 +783,11 @@ def _text_shadow(
     y1 = min(canvas.height, round(bottom) + pad)
     if x1 <= x0 or y1 <= y0:
         return
-    layer = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
-    paint(ImageDraw.Draw(layer), x0, y0)
-    canvas.alpha_composite(layer.filter(ImageFilter.GaussianBlur(blur)), (x0, y0))
+    mask = Image.new("L", (x1 - x0, y1 - y0), 0)
+    paint(ImageDraw.Draw(mask), x0, y0)
+    blurred = mask.filter(ImageFilter.GaussianBlur(blur))
+    fill = (0, 0, 0, 255) if canvas.mode == "RGBA" else (0, 0, 0)
+    canvas.paste(fill, (x0, y0), blurred)
 
 
 def _draw_mixed(
@@ -732,7 +806,7 @@ def _draw_mixed(
             shadow_ink = (x + bb[0], y + bb[1], x + bb[2], y + bb[3])
 
             def paint_plain(d: ImageDraw.ImageDraw, ox: int, oy: int) -> None:
-                d.text((x - ox, y - oy), text, font=font, fill=(0, 0, 0, _SHADOW_ALPHA))
+                d.text((x - ox, y - oy), text, font=font, fill=_SHADOW_ALPHA)
 
             _text_shadow(draw._image, shadow_ink, paint_plain)
         draw.text(xy, text, fill=fill, font=font)
@@ -769,7 +843,7 @@ def _draw_mixed(
 
         def paint_glyphs(d: ImageDraw.ImageDraw, ox: int, oy: int) -> None:
             for gx, ch in glyphs:
-                d.text((gx - ox, y - oy), ch, font=font, fill=(0, 0, 0, _SHADOW_ALPHA))
+                d.text((gx - ox, y - oy), ch, font=font, fill=_SHADOW_ALPHA)
 
         _text_shadow(canvas, shadow_ink, paint_glyphs)
 
@@ -971,22 +1045,23 @@ async def fetch_resources(data: dict[str, Any]) -> tuple[Image.Image, Image.Imag
     return cover, avatar
 
 
-def render(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> bytes:
+def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> Image.Image:
     max_w = 1920
     if cover.width > max_w:
         ratio = max_w / cover.width
-        cover = cover.resize((max_w, round(cover.height * ratio)), Image.Resampling.LANCZOS)
+        base = cover.convert("RGB") if cover.mode != "RGB" else cover
+        canvas = base.resize((max_w, round(cover.height * ratio)), Image.Resampling.LANCZOS)
+    else:
+        canvas = cover.copy() if cover.mode == "RGB" else cover.convert("RGB")
 
-    w, h = cover.size
-    canvas = cover.convert("RGBA")
+    w, h = canvas.size
     grad_start, grad_alpha = _gradient_mask(w, h)
     if grad_alpha is not None:
-        canvas.paste((0, 0, 0, 255), (0, grad_start, w, h), grad_alpha)
+        canvas.paste((0, 0, 0), (0, grad_start, w, h), grad_alpha)
 
     pad_x = _scale(h, 0.05)
     pad_bottom = _scale(h, 0.04)
     avatar_size = _scale(h, 0.12)
-    av = _circle_avatar(avatar.convert("RGBA"), avatar_size)
 
     font_name = _load_font(FONT_BOLD, _scale(h, 0.07))
     font_stat = _load_font(FONT_REGULAR, _scale(h, 0.034))
@@ -1002,7 +1077,7 @@ def render(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> byt
     coins = _fmt_num(stat.get("coin", 0))
     favs = _fmt_num(stat.get("favorite", 0))
 
-    draw = ImageDraw.Draw(canvas)
+    draw = ImageDraw.Draw(canvas, "RGBA")
 
     icon_h = _scale(h, 0.034)
     icon_gap = _scale(h, 0.008)
@@ -1075,11 +1150,7 @@ def render(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> byt
 
     bar_y = title_start_y - gap - bar_h
 
-    bar = Image.new("RGBA", (bar_w, bar_h), (0, 0, 0, 0))
-    bar_draw = ImageDraw.Draw(bar)
-    bar_draw.rounded_rectangle((0, 0, bar_w - 1, bar_h - 1), radius=round(bar_h / 2), fill=(255, 255, 255, 30))
-    bar = bar.filter(ImageFilter.GaussianBlur(radius=1))
-    canvas.paste(bar, (pad_x, bar_y), bar)
+    canvas.paste((255, 255, 255), (pad_x, bar_y), _stat_bar_mask(bar_w, bar_h))
 
     cursor_x = pad_x + bar_pad_x
     for icon, val, bbox in stat_parts:
@@ -1092,7 +1163,7 @@ def render(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> byt
         cursor_x += bbox[2] + stat_gap
 
     row1_y = bar_y - gap - avatar_size
-    canvas.paste(av, (pad_x, row1_y), av)
+    _paste_circle_avatar(canvas, avatar, (pad_x, row1_y), avatar_size)
 
     name_x = pad_x + avatar_size + _scale(h, 0.03)
     name_bbox = draw.textbbox((0, 0), uploader or "Ag", font=font_name)
@@ -1100,8 +1171,27 @@ def render(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> byt
     name_y = row1_y + (avatar_size - name_h) // 2 - name_bbox[1]
     _draw_mixed(draw, (name_x, name_y), uploader, fill=(255, 255, 255), font=font_name, emoji_size=name_h)
 
-    canvas = canvas.convert("RGB")
+    return canvas if canvas.mode == "RGB" else canvas.convert("RGB")
+
+
+def render(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> bytes:
+    canvas = _render_canvas(info, cover, avatar)
     buf = BytesIO()
     canvas.save(buf, format="JPEG", quality=92, subsampling=0)
-    buf.seek(0)
-    return buf.read()
+    return buf.getvalue()
+
+
+def render_to_file(info: dict[str, Any], cover: Image.Image, avatar: Image.Image, path: str) -> str:
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+    try:
+        canvas = _render_canvas(info, cover, avatar)
+        with open(tmp, "wb") as file:
+            canvas.save(file, format="JPEG", quality=92, subsampling=0)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+    return path

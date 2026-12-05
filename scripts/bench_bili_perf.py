@@ -115,7 +115,7 @@ def _stage_breakdown(info: dict[str, Any], cover: Image.Image, avatar: Image.Ima
     clear_render_caches()
     for name, label in (
         ("_gradient_mask", "gradient"),
-        ("_circle_avatar", "avatar"),
+        ("_paste_circle_avatar", "avatar"),
         ("_load_font", "font_load"),
         ("_wrap_text_mixed", "text_wrap"),
         ("_draw_mixed", "draw_mixed"),
