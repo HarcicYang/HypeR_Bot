@@ -1,0 +1,39 @@
+{
+  "created_at": "2026-12-05T12:17:36+0800",
+  "duration_seconds": 3.929,
+  "metrics": {
+    "dispatch_ms": 5.544,
+    "dispatch_accepted": 10000,
+    "dispatch_tasks": 10000,
+    "multimodal_data_uris": 5,
+    "multimodal_raw_sources": 15,
+    "multimodal_payload_chars": 1555,
+    "session_list_ms": 0.312,
+    "session_max_loop_lag_ms": 0.0,
+    "session_context_count": 40,
+    "wavefront_ms": 414.97,
+    "wavefront_max_active": 1,
+    "memory_rounds_ms": 1279.149,
+    "memory_entries": 550,
+    "content_bytes": 5400150,
+    "content_ops_ms": 1392.981
+  },
+  "checks": {
+    "dispatch_gate": false,
+    "multimodal_data_uri_stability": false,
+    "multimodal_sliding_window": false,
+    "session_loop_lag": true,
+    "wavefront_dispatch": false,
+    "memory_incremental_index": true,
+    "content_store_ops": true
+  },
+  "notes": {
+    "dispatch_gate": "非白名单普通群消息/群通知通过 10000 条，预计分配 10000 个 Task",
+    "multimodal_data_uri_stability": "data URI 5 个，裸来源 15 个",
+    "multimodal_sliding_window": "较老图片轮次应降级为轻量文本占位",
+    "session_loop_lag": "上下文枚举期间最大事件循环滞后 0.00ms",
+    "wavefront_dispatch": "耗时 415.0ms，最大并发 1，顺序保持=True",
+    "memory_incremental_index": "50 轮增量写入+500 次检索耗时 1.279s",
+    "content_store_ops": "20 次 list、10 次 search、10 次 read 总耗时 1.393s"
+  }
+}

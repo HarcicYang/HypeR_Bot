@@ -1,7 +1,6 @@
 """Agent core runtime implementation."""
 
 import asyncio
-import base64
 import contextlib
 import copy
 import inspect
@@ -65,8 +64,8 @@ logger.set_level(config.log_level)
 _REPR_IMAGE_RE = re.compile(r"(?:OneBot)?Image\(source='([^']+)'")
 _REPR_TEXT_RE = re.compile(r"(?:OneBot)?Text\(text=(?:'((?:\\.|[^'])*)'|\"((?:\\.|[^\"])*)\")\)")
 
-_concurrency_limit: int = int(config.others.get("agent_max_concurrency") or 0)
 _semaphore: asyncio.Semaphore | None = None
+_semaphore_limit = 0
 
 # Google 官方文档给出的占位签名,用于历史消息兜底
 # https://ai.google.dev/gemini-api/docs/thought-signatures
@@ -82,51 +81,12 @@ _GOOGLE_HOST_MARKERS = (
 
 _RAG_QUERY_LIMIT = 4000
 _USER_PARTS_CACHE_LIMIT = 256
-_IMAGE_URI_CACHE_LIMIT = 32
-_IMAGE_URI_CACHE_MAX_CHARS = 32 * 1024 * 1024
-_IMAGE_URI_CACHE: OrderedDict[str, str] = OrderedDict()
-_IMAGE_URI_CACHE_CHARS = 0
-
-
-def _cached_image_uri(source: str) -> str | None:
-    uri = _IMAGE_URI_CACHE.get(source)
-    if uri is not None:
-        _IMAGE_URI_CACHE.move_to_end(source)
-    return uri
-
-
-def _cache_image_uri(source: str, uri: str) -> None:
-    global _IMAGE_URI_CACHE_CHARS
-    if len(uri) > _IMAGE_URI_CACHE_MAX_CHARS:
-        return
-    previous = _IMAGE_URI_CACHE.pop(source, None)
-    if previous is not None:
-        _IMAGE_URI_CACHE_CHARS -= len(previous)
-    _IMAGE_URI_CACHE[source] = uri
-    _IMAGE_URI_CACHE_CHARS += len(uri)
-    while len(_IMAGE_URI_CACHE) > _IMAGE_URI_CACHE_LIMIT or _IMAGE_URI_CACHE_CHARS > _IMAGE_URI_CACHE_MAX_CHARS:
-        _, removed = _IMAGE_URI_CACHE.popitem(last=False)
-        _IMAGE_URI_CACHE_CHARS -= len(removed)
 
 
 def clear_image_uri_cache() -> None:
-    global _IMAGE_URI_CACHE_CHARS
-    _IMAGE_URI_CACHE.clear()
-    _IMAGE_URI_CACHE_CHARS = 0
+    from modules.AgentRuntime.image_cache import clear_cache
 
-
-def _file_image_data_uri(path: str) -> str | None:
-    try:
-        import filetype
-
-        with open(path, "rb") as file:
-            raw_bytes = file.read()
-        guessed = filetype.guess(raw_bytes)
-        mime = guessed.mime if guessed else "image/png"
-        encoded = base64.b64encode(raw_bytes).decode("ascii")
-        return f"data:{mime};base64,{encoded}"
-    except OSError:
-        return None
+    clear_cache()
 
 
 def _atomic_write_text(path: str, text: str) -> None:
@@ -141,6 +101,82 @@ def _atomic_write_text(path: str, text: str) -> None:
     finally:
         with contextlib.suppress(OSError):
             os.remove(tmp)
+
+
+def _sanitize_loaded_history(data: list[Any]) -> list[Any]:
+    for message in data:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        raw = message.get("content")
+        if isinstance(raw, str) and "<" in raw:
+            cleaned, _, _ = _parse_embedded_tool_calls(raw)
+            if cleaned != raw:
+                logger.warning("已从历史 assistant 消息中清除 DSML/XML 伪工具调用文本")
+                message["content"] = cleaned
+    while (
+        data
+        and isinstance(data[0], dict)
+        and data[0].get("role") != "system"
+        and str(data[0].get("content", "")).startswith("# 角色")
+    ):
+        data.pop(0)
+    return data
+
+
+def read_history_file(path: str) -> list[Any] | None:
+    try:
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
+    except (FileNotFoundError, IndexError, KeyError, json.JSONDecodeError):
+        return None
+    return _sanitize_loaded_history(data) if isinstance(data, list) else None
+
+
+def read_tasks_file(path: str) -> list[str] | None:
+    try:
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
+    except (FileNotFoundError, IndexError, KeyError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, list) else None
+
+
+def _history_turn_count(history: list[Any]) -> int:
+    count = 0
+    in_turn = False
+    for message in history:
+        if not isinstance(message, dict) or message.get("role") == "system":
+            continue
+        if message.get("role") == "user":
+            if in_turn:
+                count += 1
+            in_turn = True
+    return count + int(in_turn)
+
+
+def _write_core_files(
+    history_path: str,
+    tasks_path: str,
+    history: list[Any],
+    tasks: list[str],
+    write_tasks: bool,
+) -> None:
+    history_text = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
+    _atomic_write_text(history_path, history_text)
+    if write_tasks:
+        tasks_text = json.dumps(tasks, ensure_ascii=False, indent=2)
+        _atomic_write_text(tasks_path, tasks_text)
+    meta_path = os.path.join(os.path.dirname(history_path) or ".", "meta.json")
+    meta_text = json.dumps(
+        {
+            "turns": _history_turn_count(history),
+            "messages": len(history),
+            "updated_at": int(time.time()),
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    _atomic_write_text(meta_path, meta_text)
 
 
 def _clip_rag_query(text: str, limit: int = _RAG_QUERY_LIMIT) -> str:
@@ -197,13 +233,21 @@ def _has_meaningful_memory_query(text: str) -> bool:
     return len(re.sub(r"[^\w\u4e00-\u9fff]+", "", text)) >= 2
 
 
-def _acquire_semaphore() -> asyncio.Semaphore | None:
-    global _semaphore
-    if _concurrency_limit <= 0:
-        return None
-    if _semaphore is None:
-        _semaphore = asyncio.Semaphore(_concurrency_limit)
-    return _semaphore
+@contextlib.asynccontextmanager
+async def _llm_concurrency_guard() -> Any:
+    global _semaphore, _semaphore_limit
+    try:
+        limit = int(config.others.get("agent_max_concurrency") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0:
+        yield
+        return
+    if _semaphore is None or _semaphore_limit != limit:
+        _semaphore = asyncio.Semaphore(limit)
+        _semaphore_limit = limit
+    async with _semaphore:
+        yield
 
 
 def _load_profiles() -> dict[str, _AgentProfile]:
@@ -244,6 +288,9 @@ class AgentCore:
         session_key: SessionKey | None = None,
         session_manager: Any = None,
         shared_memory: Any = None,
+        preloaded_history: list[Any] | None = None,
+        preloaded_tasks: list[str] | None = None,
+        preloaded_profile_summary_pending: bool | None = None,
     ) -> None:
         self.bot_api = bot_api
         self.api_manager = api_manager
@@ -272,53 +319,29 @@ class AgentCore:
                 # }
             }
         }
-        self.history: list[Any] = [
-            {"role": "system", "content": self.system_prompt.replace("[ulist]", str(config.owner))}
-        ]
-        try:
-            with open(self.history_path, encoding="utf-8") as f:
-                data = json.load(f)
-            # 历史中的 DSML/XML 伪工具调用文本会污染后续请求(可能触发 400),载入时清掉。
-            if isinstance(data, list):
-                for message in data:
-                    if not isinstance(message, dict) or message.get("role") != "assistant":
-                        continue
-                    raw = message.get("content")
-                    if isinstance(raw, str) and "<" in raw:
-                        cleaned, _, _ = _parse_embedded_tool_calls(raw)
-                        if cleaned != raw:
-                            logger.warning("已从历史 assistant 消息中清除 DSML/XML 伪工具调用文本")
-                            message["content"] = cleaned
-            # 旧版本可能把 system 文本存成 role=user 的脏条目(开头是 system 提示词),
-            # 会导致 history[0] 不是 system:切换人设被 guard 跳过、且提示词会被当作
-            # user 消息发给模型,让模型沿用旧人设。这里识别并清掉,再保证第一条是 system。
-            while (
-                data
-                and isinstance(data[0], dict)
-                and data[0].get("role") != "system"
-                and str(data[0].get("content", "")).startswith("# 角色")
-            ):
-                data.pop(0)
-            if not data or not isinstance(data[0], dict) or data[0].get("role") != "system":
-                data.insert(0, {"role": "system", "content": self.system_prompt.replace("[ulist]", str(config.owner))})
-            else:
-                data[0]["content"] = self.system_prompt.replace("[ulist]", str(config.owner))
-            self.history = data
-        except (FileNotFoundError, IndexError, KeyError, json.JSONDecodeError):
-            pass
-        self._profile_summary_pending = (
-            bool(config.others.get("agent_profile_switch_summary", True))
-            and self.role == "main"
-            and self.session_key is not None
-            and self._has_substantive_history()
-            and _history_needs_profile_summary(self.history_path)
+        system_content = self.system_prompt.replace("[ulist]", str(config.owner))
+        data: list[Any] = (
+            list(preloaded_history) if preloaded_history is not None else read_history_file(self.history_path) or []
         )
-        self.chat_tasks: list[str] = []
-        try:
-            with open(self.tasks_path, encoding="utf-8") as f:
-                self.chat_tasks = json.load(f)
-        except FileNotFoundError:
-            pass
+        data = _sanitize_loaded_history(data)
+        if not data or not isinstance(data[0], dict) or data[0].get("role") != "system":
+            data.insert(0, {"role": "system", "content": system_content})
+        else:
+            data[0]["content"] = system_content
+        self.history: list[Any] = data
+        if preloaded_profile_summary_pending is not None:
+            self._profile_summary_pending = preloaded_profile_summary_pending
+        else:
+            self._profile_summary_pending = (
+                bool(config.others.get("agent_profile_switch_summary", True))
+                and self.role == "main"
+                and self.session_key is not None
+                and self._has_substantive_history()
+                and _history_needs_profile_summary(self.history_path)
+            )
+        self.chat_tasks = (
+            list(preloaded_tasks) if preloaded_tasks is not None else (read_tasks_file(self.tasks_path) or [])
+        )
         self._tasks_dirty = False
         # RAG 长期记忆(BGE 向量检索 + BM25 降级)
         from modules.AgentTools.memory_store import MemoryStore
@@ -334,21 +357,25 @@ class AgentCore:
         self._notice_count = 0
         self._tool_loop_active = False
         self._prompt_state: tuple[Any, ...] | None = None
-        self._multimodal_cache: OrderedDict[
-            int, tuple[str, list[tuple[Literal["text", "image"], str]] | None]
-        ] = OrderedDict()
+        self._responses_tools_cache: list[dict[str, Any]] | None = None
+        self._parsed_sources_cache: OrderedDict[int, tuple[str, list[tuple[Literal["text", "image"], str]] | None]] = (
+            OrderedDict()
+        )
+        self._current_rag_context = ""
         self._pending_profile_switch: tuple[str, _AgentProfile, str] | None = None
         self._pending_summary: str | None = None
         self._auto_summary_task: asyncio.Task[None] | None = None
         self.last_used: float = 0.0
         self._evicting = False
         self._state_lock = asyncio.Lock()
+        self._save_lock = asyncio.Lock()
         self._idle_event = asyncio.Event()
         self._idle_event.set()
         self._processing_started: float | None = None  # 当前处理轮开始时刻(monotonic)
         self._stop_ev: asyncio.Event | None = None  # 置位后当前处理轮立即中止
         self._apply_api_runtime(runtime, refresh_prompt=False)
         self._prompt_state = self._current_prompt_state()
+        self._responses_tools_cache = self._build_responses_tools()
 
     # -- runtime 接口(供工具经 ToolContext.runtime 调用) --
 
@@ -401,10 +428,10 @@ class AgentCore:
         else:
             self.history.insert(0, {"role": "system", "content": new_content})
 
-    def _history_text_for_summary(self) -> str:
+    def _history_text_for_summary(self, messages: list[Any] | None = None) -> str:
         """把当前 history 压成可供 LLM 摘要的紧凑文本(跳过 system,截断长消息)。"""
         lines: list[str] = []
-        for m in self.history:
+        for m in messages if messages is not None else self.history:
             if not isinstance(m, dict) or m.get("role") == "system":
                 continue
             role = str(m.get("role"))
@@ -500,20 +527,21 @@ class AgentCore:
     async def _summary_completion(self, system_prompt: str, text: str, max_tokens: int) -> str:
         """Run one text-only summary request through the configured API mode."""
         if self.api_mode == "responses":
-            response = await asyncio.wait_for(
-                self._oai.responses.create(
-                    model=self.model,
-                    input=cast(
-                        Any,
-                        [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": text},
-                        ],
+            async with _llm_concurrency_guard():
+                response = await asyncio.wait_for(
+                    self._oai.responses.create(
+                        model=self.model,
+                        input=cast(
+                            Any,
+                            [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": text},
+                            ],
+                        ),
+                        max_output_tokens=max_tokens,
                     ),
-                    max_output_tokens=max_tokens,
-                ),
-                timeout=90,
-            )
+                    timeout=90,
+                )
             result = str(getattr(response, "output_text", "") or "").strip()
             if result:
                 return result
@@ -527,22 +555,23 @@ class AgentCore:
                         parts.append(str(part_text))
             return "".join(parts).strip()
 
-        response = await asyncio.wait_for(
-            self._oai.chat.completions.create(
-                model=self.model,
-                messages=cast(
-                    Any,
-                    [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": text},
-                    ],
+        async with _llm_concurrency_guard():
+            response = await asyncio.wait_for(
+                self._oai.chat.completions.create(
+                    model=self.model,
+                    messages=cast(
+                        Any,
+                        [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": text},
+                        ],
+                    ),
+                    temperature=0.2,
+                    max_tokens=max_tokens,
+                    extra_body=self.extra,
                 ),
-                temperature=0.2,
-                max_tokens=max_tokens,
-                extra_body=self.extra,
-            ),
-            timeout=90,
-        )
+                timeout=90,
+            )
         return (response.choices[0].message.content or "").strip()
 
     async def _generate_profile_switch_summary(
@@ -556,15 +585,23 @@ class AgentCore:
             return existing_summary or "（无历史内容）"
         max_tokens = max(500, int(config.others.get("agent_profile_summary_max_tokens") or 3000))
         try:
-            partials: list[str] = []
-            for index, chunk in enumerate(chunks, start=1):
-                partial = await self._summary_completion(
-                    PROFILE_SUMMARY_SYSTEM,
-                    f"这是第 {index}/{len(chunks)} 段记录:\n\n{chunk}",
-                    min(1500, max_tokens),
+            semaphore = asyncio.Semaphore(3)
+
+            async def summarize_chunk(index: int, chunk: str) -> str:
+                async with semaphore:
+                    return await self._summary_completion(
+                        PROFILE_SUMMARY_SYSTEM,
+                        f"这是第 {index}/{len(chunks)} 段记录:\n\n{chunk}",
+                        min(1500, max_tokens),
+                    )
+
+            partials = [
+                partial
+                for partial in await asyncio.gather(
+                    *(summarize_chunk(index, chunk) for index, chunk in enumerate(chunks, start=1))
                 )
-                if partial:
-                    partials.append(partial)
+                if partial
+            ]
             if len(partials) == 1 and not existing_summary:
                 return partials[0]
             merge_parts: list[str] = []
@@ -642,11 +679,17 @@ class AgentCore:
         tail = lines[-120:]
         return "上下文自动总结不可用,降级为原文摘录:\n" + "\n".join(line[:500] for line in tail)
 
-    async def _generate_history_summary(self) -> str:
+    async def _generate_history_summary(
+        self,
+        messages: list[Any] | None = None,
+        existing_summary: str = "",
+    ) -> str:
         """让 LLM 自动压缩当前历史;失败时降级为原文摘录。"""
-        text = self._history_text_for_summary()
+        text = self._history_text_for_summary(messages)
         if not text.strip():
             return "（当前无对话历史）"
+        if existing_summary:
+            text = f"已有摘要:\n{existing_summary}\n\n新增记录:\n{text}"
         try:
             summary = await self._summary_completion(
                 (
@@ -693,9 +736,35 @@ class AgentCore:
     async def _run_auto_summary(self) -> None:
         logger.info("历史超过阈值，自动总结上下文")
         try:
-            await self.summarize_current_context()
+            await self._acquire_processing_slot()
+            try:
+                await self._summarize_auto_context()
+            finally:
+                await self._release_processing_slot()
         except Exception:
             logger.error("自动总结失败: " + traceback.format_exc())
+
+    async def _summarize_auto_context(self) -> None:
+        """Archive an old prefix while keeping the latest raw turns intact."""
+        keep_turns = max(1, int(config.others.get("agent_auto_summary_keep_turns") or 6))
+        messages, existing_summary = self._history_without_summary()
+        turns = self._turns_from_messages(messages)
+        if len(turns) <= keep_turns:
+            logger.info("自动总结未归档：可保留的原文轮次不足")
+            return
+        prefix_messages = [message for turn in turns[:-keep_turns] for message in turn]
+        tail_turns = turns[-keep_turns:]
+        summary = await self._generate_history_summary(prefix_messages, existing_summary)
+        new_history: list[dict[str, Any]] = [
+            {"role": "system", "content": self.system_prompt.replace("[ulist]", str(config.owner))},
+            {"role": "user", "content": "SYSTEM -- 先前消息的全部总结 --"},
+            {"role": "assistant", "content": summary},
+        ]
+        for turn in tail_turns:
+            new_history.extend(dict(message) for message in turn)
+        self.history = new_history
+        logger.info(f"自动总结已归档较早上下文，保留最近 {keep_turns} 轮原文")
+        await self.save()
 
     async def _finish_profile_switch(self, name: str, profile: _AgentProfile, summary: str) -> str:
         """先写入自动总结,再应用新人设提示词;调用时已处于安全的历史边界。"""
@@ -1327,11 +1396,21 @@ class AgentCore:
             del self.history[first_pending:]
 
     async def save(self) -> None:
-        history_text = json.dumps(self.history, ensure_ascii=False, separators=(",", ":"))
-        await asyncio.to_thread(_atomic_write_text, self.history_path, history_text)
-        if self._tasks_dirty:
-            tasks_text = json.dumps(self.chat_tasks, ensure_ascii=False, indent=2)
-            await asyncio.to_thread(_atomic_write_text, self.tasks_path, tasks_text)
+        if not hasattr(self, "_save_lock"):
+            self._save_lock = asyncio.Lock()
+        async with self._save_lock:
+            write_tasks = self._tasks_dirty
+            history_snapshot = list(self.history)
+            tasks_snapshot = list(self.chat_tasks)
+            await asyncio.to_thread(
+                _write_core_files,
+                self.history_path,
+                self.tasks_path,
+                history_snapshot,
+                tasks_snapshot,
+                write_tasks,
+            )
+        if write_tasks:
             self._tasks_dirty = False
 
     # -- 工具状态刷新(禁用/启用后,主/子核心的 schema 与 system prompt 保持一致) --
@@ -1414,6 +1493,7 @@ class AgentCore:
         if state == self._prompt_state:
             return
         self.tools = ToolRegistry.schema(role=self.role)
+        self._responses_tools_cache = self._build_responses_tools()
         self.system_prompt = self._build_system_prompt_for_role()
         new_content = self.system_prompt.replace("[ulist]", str(config.owner))
         for i, m in enumerate(self.history):
@@ -1536,7 +1616,6 @@ class AgentCore:
         self_id: int | None = None,
         tool_choice: str = "auto",
     ) -> None:
-        sem = _acquire_semaphore()
         query_text = "" if event is None else _build_rag_query(event)
         rag_context = ""
         if query_text.strip() and self.memory.count() > 0 and _has_meaningful_memory_query(query_text):
@@ -1545,8 +1624,6 @@ class AgentCore:
                 logger.debug(f"注入 RAG 记忆 {len(rag_context)} 字符")
             except Exception:
                 rag_context = ""
-        if sem is not None:
-            await sem.acquire()
         self._sync_api_runtime()
         await self._ensure_profile_context()
         self._flush_notices()
@@ -1575,13 +1652,10 @@ class AgentCore:
                 source=self.name,
             )
             ev_envelope = {"event": ev.to_dict(), "system_message": sys_msg}
-        # RAG 自动注入:检索结果作为本轮 user 事件的一部分,保持在稳定历史前缀之后。
-        if ev_envelope is not None and rag_context:
-            # 不截断检索结果;完整内容随 user 消息一起进入并持久化到 history。
-            ev_envelope["retrieved_memory"] = rag_context
         ev_data = json.dumps(ev_envelope, ensure_ascii=False) if ev_envelope is not None else None
         timer_wait = asyncio.create_task(timer_ev.wait())
         stop_wait = asyncio.create_task(stop_ev.wait())
+        self._current_rag_context = rag_context
         try:
             while not timer_ev.is_set() and not stop_ev.is_set():
                 try:
@@ -1671,6 +1745,7 @@ class AgentCore:
                     TimeoutError("System Context 处理超时(600s)"),
                 )
         finally:
+            self._current_rag_context = ""
             self._stop_ev = None
             self._processing_started = None
             timer_task.cancel()
@@ -1690,13 +1765,9 @@ class AgentCore:
                 logger.info(f"处理已被用户中止，用时 {duration:.3f}s")
             else:
                 logger.info(f"处理完成，用时 {duration:.3f}s")
-            try:
-                # 事件处理已结束:此时注入待通知的 SubAgent 状态事件,不会打断 tool_calls 配对
-                self._flush_notices()
-                await self._finish_pending_summary()
-            finally:
-                if sem is not None:
-                    sem.release()
+            # 事件处理已结束:此时注入待通知的 SubAgent 状态事件,不会打断 tool_calls 配对
+            self._flush_notices()
+            await self._finish_pending_summary()
             # 锁已释放,再调度自动总结;任务内部自行抢锁,与后续事件处理串行。
             self._maybe_schedule_auto_summary()
 
@@ -1712,7 +1783,11 @@ class AgentCore:
             self._refresh_tools()
             tool_choice_n: Any = self._make_tool_choice(tool_choice)
             if data is not None:
-                dup = any(m.get("role") == "user" and m.get("content") == data for m in self.history)
+                last_user = next(
+                    (m for m in reversed(self.history) if isinstance(m, dict) and m.get("role") == "user"),
+                    None,
+                )
+                dup = last_user is not None and last_user.get("content") == data
                 if not dup:
                     self.history.append({"role": "user", "content": data})
             while True:
@@ -1772,22 +1847,22 @@ class AgentCore:
                         )
                         self.history.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": str(rs)})
 
-                    if len(func_actions) > 1:
-                        all_parallel_safe = all(
-                            (reg := ToolRegistry._tools.get(cast(str, action["name"]))) is None or reg.parallel_safe
-                            for action, _ in func_actions
-                        )
-                    else:
-                        all_parallel_safe = False
-                    if all_parallel_safe:
-                        results = await asyncio.gather(
-                            *(dispatch_one(action, params) for action, params in func_actions)
-                        )
-                        for result in results:
-                            append_result(result)
-                    else:
-                        for action, params in func_actions:
-                            append_result(await dispatch_one(action, params))
+                    waves: list[tuple[bool, list[tuple[dict[str, Any], dict[str, Any]]]]] = []
+                    for action, params in func_actions:
+                        registration = ToolRegistry._tools.get(cast(str, action["name"]))
+                        parallel = registration is not None and registration.parallel_safe
+                        if parallel and waves and waves[-1][0]:
+                            waves[-1][1].append((action, params))
+                        else:
+                            waves.append((parallel, [(action, params)]))
+                    for parallel, wave in waves:
+                        if parallel:
+                            results = await asyncio.gather(*(dispatch_one(action, params) for action, params in wave))
+                            for result in results:
+                                append_result(result)
+                        else:
+                            for action, params in wave:
+                                append_result(await dispatch_one(action, params))
                     had_action = had_action or bool(func_actions)
                 finally:
                     # 当前 assistant 的所有 function_call 都补完 tool 输出后:
@@ -1818,48 +1893,11 @@ class AgentCore:
             return {"type": "function", "name": tool_choice}
         return {"type": "function", "function": {"name": tool_choice}}
 
-    async def _download_image_data_uri(self, url: str) -> str | None:
-        """下载远程图片并转成 data URI;基于 sha256(url) 的磁盘文件缓存,不驻留内存。"""
-        from modules.AgentRuntime.image_cache import load_or_download
-
-        return await load_or_download(url)
-
     async def _image_source_to_url(self, source: str) -> str | None:
-        """图片来源（URL / base64 / file:// / 本地路径）→ data URI。
+        """Normalize any supported image source to a model-ready data URI."""
+        from modules.AgentRuntime.image_cache import resolve_image_data_uri
 
-        QQ 等渠道的图片 URL 对第三方模型通常不可直接下载,统一由 bot 本地下载后
-        以 data URI 交给模型;base64/本地文件直接转换。
-        """
-        cached = _cached_image_uri(source)
-        if cached is not None:
-            return cached
-        if source.startswith(("http://", "https://")):
-            result = await self._download_image_data_uri(source)
-            if result is not None:
-                _cache_image_uri(source, result)
-            return result
-
-        if source.startswith("base64://"):
-            raw = source[len("base64://") :]
-            try:
-                import filetype
-
-                decoded = base64.b64decode(raw)
-                guessed = filetype.guess(decoded)
-                mime = guessed.mime if guessed is not None else "image/png"
-            except Exception:
-                mime = "image/png"
-            result = f"data:{mime};base64,{raw}"
-            _cache_image_uri(source, result)
-            return result
-
-        path = source[7:] if source.startswith("file://") else source
-        if path and os.path.isfile(path):
-            result = await asyncio.to_thread(_file_image_data_uri, path)
-            if result is not None:
-                _cache_image_uri(source, result)
-            return result
-        return None
+        return await resolve_image_data_uri(source)
 
     @staticmethod
     def _parse_multimodal_sources(content: str) -> list[tuple[Literal["text", "image"], str]] | None:
@@ -1898,44 +1936,66 @@ class AgentCore:
                 image_count += 1
         return parts if image_count else None
 
-    def _cache_user_parts(
+    def _parsed_sources_for(
         self,
         message: dict[str, Any],
         content: str,
-        parts: list[tuple[Literal["text", "image"], str]] | None,
-    ) -> None:
+    ) -> list[tuple[Literal["text", "image"], str]] | None:
+        if not hasattr(self, "_parsed_sources_cache"):
+            self._parsed_sources_cache = OrderedDict()
         key = id(message)
-        self._multimodal_cache.pop(key, None)
-        self._multimodal_cache[key] = (content, parts)
-        while len(self._multimodal_cache) > _USER_PARTS_CACHE_LIMIT:
-            self._multimodal_cache.popitem(last=False)
+        cached = self._parsed_sources_cache.get(key)
+        if cached is not None and cached[0] is content:
+            self._parsed_sources_cache.move_to_end(key)
+            return cached[1]
+        parsed = self._parse_multimodal_sources(content)
+        self._parsed_sources_cache.pop(key, None)
+        self._parsed_sources_cache[key] = (content, parsed)
+        while len(self._parsed_sources_cache) > _USER_PARTS_CACHE_LIMIT:
+            self._parsed_sources_cache.popitem(last=False)
+        return parsed
+
+    def _multimodal_history_indices(self) -> tuple[set[int], set[int]]:
+        all_indices: list[int] = []
+        for index, message in enumerate(self.history):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            content = message.get("content")
+            if isinstance(content, str) and self._parsed_sources_for(message, content) is not None:
+                all_indices.append(index)
+        keep_turns = max(1, int(config.others.get("agent_multimodal_keep_turns") or 3))
+        return set(all_indices), set(all_indices[-keep_turns:])
+
+    @staticmethod
+    def _append_user_context(content: Any, extra_text: str) -> Any:
+        if not extra_text or not isinstance(content, str):
+            return content
+        return f"{content}\n\n{extra_text}"
 
     async def _multimodal_user_parts(
         self,
         content: Any,
         message: dict[str, Any] | None = None,
+        *,
+        allow_images: bool = True,
+        extra_text: str = "",
     ) -> list[tuple[Literal["text", "image"], str]] | None:
         """用户历史消息 → 协议无关的 text/image 内容。
 
         开启 native_multimodal 且当前用户消息包含可读取图片时,返回协议无关的内容
         列表;没有图片或结构不匹配时返回 None,由调用方保持原有字符串。
         """
-        if not self.native_multimodal or not isinstance(content, str):
+        if not self.native_multimodal or not allow_images or not isinstance(content, str):
             return None
-        cache_key: int | None = None
         if message is not None:
-            if not hasattr(self, "_multimodal_cache"):
-                self._multimodal_cache = OrderedDict()
-            cache_key = id(message)
-            cached = self._multimodal_cache.get(cache_key)
-            if cached is not None and cached[0] is content:
-                self._multimodal_cache.move_to_end(cache_key)
-                return cached[1]
-        parsed = self._parse_multimodal_sources(content)
-        if message is not None:
-            self._cache_user_parts(message, content, parsed)
+            parsed = self._parsed_sources_for(message, content)
+        else:
+            parsed = self._parse_multimodal_sources(content)
         if parsed is None:
             return None
+        image_sources = [value for kind, value in parsed if kind == "image"]
+        resolved = await asyncio.gather(*(self._image_source_to_url(source) for source in image_sources))
+        resolved_sources = iter(resolved)
         parts: list[tuple[Literal["text", "image"], str]] = []
         image_count = 0
         has_text = any(kind == "text" for kind, _ in parsed)
@@ -1943,8 +2003,7 @@ class AgentCore:
             if kind == "text":
                 parts.append(("text", value))
             else:
-                source = value
-                image_url = await self._image_source_to_url(source)
+                image_url = next(resolved_sources)
                 if image_url:
                     parts.append(("image", image_url))
                     image_count += 1
@@ -1955,23 +2014,49 @@ class AgentCore:
             return None
         if not has_text:
             parts.insert(0, ("text", "用户发送了图片"))
+        if extra_text:
+            parts.append(("text", extra_text))
         return parts
 
-    async def _chat_user_content(self, content: Any, message: dict[str, Any] | None = None) -> Any:
+    async def _chat_user_content(
+        self,
+        content: Any,
+        message: dict[str, Any] | None = None,
+        *,
+        allow_images: bool = True,
+        extra_text: str = "",
+    ) -> Any:
         """用户历史消息 → Chat Completions content。"""
-        parts = await self._multimodal_user_parts(content, message)
+        parts = await self._multimodal_user_parts(
+            content,
+            message,
+            allow_images=allow_images,
+            extra_text=extra_text,
+        )
         if parts is None:
-            return content
+            return self._append_user_context(content, extra_text)
         return [
             ({"type": "text", "text": value} if kind == "text" else {"type": "image_url", "image_url": {"url": value}})
             for kind, value in parts
         ]
 
-    async def _responses_user_content(self, content: Any, message: dict[str, Any] | None = None) -> Any:
+    async def _responses_user_content(
+        self,
+        content: Any,
+        message: dict[str, Any] | None = None,
+        *,
+        allow_images: bool = True,
+        extra_text: str = "",
+    ) -> Any:
         """用户历史消息 → Responses API content。"""
-        parts = await self._multimodal_user_parts(content, message)
+        parts = await self._multimodal_user_parts(
+            content,
+            message,
+            allow_images=allow_images,
+            extra_text=extra_text,
+        )
         if parts is None:
-            return content
+            return self._append_user_context(content, extra_text)
         return [
             (
                 {"type": "input_text", "text": value}
@@ -2013,8 +2098,18 @@ class AgentCore:
         直接发给 Chat Completions 会被某些供应商拒绝(如 reasoning 必须是 string)。
         这里只保留 OpenAI Chat 协议字段。
         """
+        image_indices, recent_images = self._multimodal_history_indices()
+        rag_context = getattr(self, "_current_rag_context", "")
+        last_user = max(
+            (
+                index
+                for index, message in enumerate(self.history)
+                if isinstance(message, dict) and message.get("role") == "user"
+            ),
+            default=-1,
+        )
         out: list[dict[str, Any]] = []
-        for m in self.history:
+        for index, m in enumerate(self.history):
             if not isinstance(m, dict):
                 continue
             role = m.get("role")
@@ -2040,7 +2135,22 @@ class AgentCore:
                     }
                 )
             elif role == "user":
-                out.append({"role": "user", "content": await self._chat_user_content(m.get("content", ""), m)})
+                extra_parts: list[str] = []
+                if index in image_indices and index not in recent_images:
+                    extra_parts.append("[较早轮次图片已省略原生像素，如需重读可调用 read_image]")
+                if index == last_user and rag_context:
+                    extra_parts.append(rag_context)
+                out.append(
+                    {
+                        "role": "user",
+                        "content": await self._chat_user_content(
+                            m.get("content", ""),
+                            m,
+                            allow_images=index not in image_indices or index in recent_images,
+                            extra_text="\n\n".join(extra_parts),
+                        ),
+                    }
+                )
             elif role == "system":
                 out.append({"role": "system", "content": m.get("content", "")})
         return out
@@ -2061,16 +2171,19 @@ class AgentCore:
                 # Muse 无法重放裸 rs_ ID;无状态加密 reasoning 需要显式请求。
                 request["store"] = False
                 request["include"] = ["reasoning.encrypted_content"]
-            return await self._oai.responses.create(**request)
-        return await self._oai.chat.completions.create(
-            model=self.model,
-            messages=cast(Any, await self._history_to_chat_messages()),
-            tools=self.tools,
-            tool_choice=tool_choice_n,
-            reasoning_effort=cast(Any, self.reasoning_effort),
-            response_format=cast(Any, {"type": "json_object"}),
-            extra_body=self.extra,
-        )
+            async with _llm_concurrency_guard():
+                return await self._oai.responses.create(**request)
+        messages = cast(Any, await self._history_to_chat_messages())
+        async with _llm_concurrency_guard():
+            return await self._oai.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                tools=self.tools,
+                tool_choice=tool_choice_n,
+                reasoning_effort=cast(Any, self.reasoning_effort),
+                response_format=cast(Any, {"type": "json_object"}),
+                extra_body=self.extra,
+            )
 
     async def _history_to_items(self) -> list[dict[str, Any]]:
         """内部 chat 格式 history → Responses API 输入 items。
@@ -2081,20 +2194,40 @@ class AgentCore:
         外来的 encrypted-only reasoning 无法转换成明文,工具回合降级为普通文本。
         """
         items: list[dict[str, Any]] = []
+        image_indices, recent_images = self._multimodal_history_indices()
+        rag_context = getattr(self, "_current_rag_context", "")
+        last_user = max(
+            (
+                index
+                for index, message in enumerate(self.history)
+                if isinstance(message, dict) and message.get("role") == "user"
+            ),
+            default=-1,
+        )
         # tool 消息不单独输出:其内容作为对应 function_call 的 output 紧跟输出
         tool_out: dict[str, str] = {
             m.get("tool_call_id", ""): m.get("content", "") for m in self.history if m.get("role") == "tool"
         }
-        for m in self.history:
+        for index, m in enumerate(self.history):
             role = m.get("role")
             if role == "system":
                 items.append({"type": "message", "role": "system", "content": m.get("content", "")})
             elif role == "user":
+                extra_parts: list[str] = []
+                if index in image_indices and index not in recent_images:
+                    extra_parts.append("[较早轮次图片已省略原生像素，如需重读可调用 read_image]")
+                if index == last_user and rag_context:
+                    extra_parts.append(rag_context)
                 items.append(
                     {
                         "type": "message",
                         "role": "user",
-                        "content": await self._responses_user_content(m.get("content", ""), m),
+                        "content": await self._responses_user_content(
+                            m.get("content", ""),
+                            m,
+                            allow_images=index not in image_indices or index in recent_images,
+                            extra_text="\n\n".join(extra_parts),
+                        ),
                     }
                 )
             elif role == "tool":
@@ -2391,8 +2524,8 @@ class AgentCore:
 
         return "\n".join(lines)
 
-    def _tools_for_responses(self) -> list[dict[str, Any]] | None:
-        """Responses API 工具格式(与 chat 的 function 包装不同)+ 服务端 web_search。"""
+    def _build_responses_tools(self) -> list[dict[str, Any]] | None:
+        """Build the immutable Responses tool schema for the current prompt state."""
         tools: list[dict[str, Any]] = []
         for t in self.tools:
             fn = t["function"]
@@ -2404,9 +2537,17 @@ class AgentCore:
                     "parameters": fn["parameters"],
                 }
             )
-        if self.web_search:
+        if getattr(self, "web_search", False):
             tools.append({"type": "web_search"})
         return tools or None
+
+    def _tools_for_responses(self) -> list[dict[str, Any]] | None:
+        """Return the cached Responses tool schema."""
+        cached = getattr(self, "_responses_tools_cache", None)
+        if cached is None:
+            cached = self._build_responses_tools()
+            self._responses_tools_cache = cached
+        return cached
 
     def _parse_output(self, resp: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """解析 LLM 响应为 (动作列表, assistant 内部消息)。"""

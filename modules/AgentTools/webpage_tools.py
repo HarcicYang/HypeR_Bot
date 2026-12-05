@@ -55,6 +55,9 @@ RENDER_DIR = "./temps/agent_render"
 RENDER_TTL_SECONDS = 12 * 3600
 _render_cleanup_lock = threading.Lock()
 _CLIENT: httpx.AsyncClient | None = None
+_DNS_CACHE: dict[tuple[str, int], float] = {}
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE_TTL = 60.0
 
 
 def _client() -> httpx.AsyncClient:
@@ -77,6 +80,7 @@ async def aclose() -> None:
 @contextlib.asynccontextmanager
 async def _borrowed_client() -> Any:
     yield _client()
+
 
 _HTML_CONTENT_TYPES = {
     "text/html",
@@ -413,17 +417,24 @@ async def _check_public_url(url: str) -> None:
     """拒绝本机、内网、链路本地和保留地址，降低网页工具 SSRF 风险。"""
     parsed = urlparse(url)
     hostname = (parsed.hostname or "").rstrip(".").lower()
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    cache_key: tuple[str, int] | None = None
     if not hostname or hostname in {"localhost", "localhost.localdomain"}:
         raise ValueError("禁止访问本机地址")
     try:
         ipaddress.ip_address(hostname)
     except ValueError:
+        cache_key = (hostname, port)
+        with _DNS_CACHE_LOCK:
+            checked_at = _DNS_CACHE.get(cache_key)
+        if checked_at is not None and time.monotonic() - checked_at < _DNS_CACHE_TTL:
+            return
         try:
             infos = await asyncio.wait_for(
                 asyncio.to_thread(
                     socket.getaddrinfo,
                     hostname,
-                    parsed.port or (443 if parsed.scheme == "https" else 80),
+                    port,
                     type=socket.SOCK_STREAM,
                 ),
                 timeout=DNS_TIMEOUT,
@@ -435,6 +446,9 @@ async def _check_public_url(url: str) -> None:
         addresses = {hostname}
     if not addresses or any(not _ip_is_public(address) for address in addresses):
         raise ValueError("禁止访问内网或保留地址")
+    if cache_key is not None:
+        with _DNS_CACHE_LOCK:
+            _DNS_CACHE[cache_key] = time.monotonic()
 
 
 async def _fetch_static(url: str) -> tuple[str, str] | None:
@@ -543,8 +557,20 @@ async def _extract_html(html: str, url: str, *, favor_recall: bool = False) -> t
 
 
 async def _extract_static_page(html: str, url: str) -> _StaticExtraction:
-    (precision_title, precision_text), (recall_title, recall_text), visible_text = await asyncio.gather(
-        _extract_html(html, url),
+    precision_title, precision_text = await _extract_html(html, url)
+    title = _clean_text(precision_title or _title_from_html(html))
+    if (
+        not _has_dynamic_html_marker(html)
+        and len(precision_text) >= 800
+        and not _is_cloudflare_challenge(title, precision_text)
+    ):
+        return _StaticExtraction(
+            title=title,
+            precision_text=precision_text,
+            recall_text="",
+            visible_text="",
+        )
+    (recall_title, recall_text), visible_text = await asyncio.gather(
         _extract_html(html, url, favor_recall=True),
         _visible_html_text(html),
     )

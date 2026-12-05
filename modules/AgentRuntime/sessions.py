@@ -15,7 +15,7 @@ from hyperot.v2 import ClientAPI, Message, Quote, Text
 from modules.AgentRuntime.api_profiles import ApiProfileManager
 from modules.AgentRuntime.config_io import set_config_other
 from modules.AgentRuntime.content_store import cleanup_all
-from modules.AgentRuntime.core import AgentCore
+from modules.AgentRuntime.core import AgentCore, read_history_file, read_tasks_file
 from modules.AgentRuntime.models import (
     HISTORY_PATH,
     SESSIONS_PATH,
@@ -24,7 +24,12 @@ from modules.AgentRuntime.models import (
     SessionKey,
     SysRequest,
 )
-from modules.AgentRuntime.profiles import AgentProfile, load_profiles, mark_profile_switch
+from modules.AgentRuntime.profiles import (
+    AgentProfile,
+    history_needs_profile_summary,
+    load_profiles,
+    mark_profile_switch,
+)
 from modules.AgentRuntime.prompts import ROLE_PROMPT
 
 config = configurator.BotConfig.get("hyper-bot")
@@ -38,6 +43,45 @@ def _load_profiles() -> dict[str, AgentProfile]:
 
 def _save_profile_name_to_config(name: str) -> None:
     set_config_other("agent_profile", name)
+
+
+def _context_stats(directory: str) -> tuple[int, int]:
+    meta_path = os.path.join(directory, "meta.json")
+    try:
+        with open(meta_path, encoding="utf-8") as file:
+            meta = json.load(file)
+        if isinstance(meta, dict):
+            return int(meta.get("turns") or 0), int(meta.get("messages") or 0)
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+
+    history = read_history_file(os.path.join(directory, "history.json")) or []
+    stats = (AgentCore.history_turn_count(history), len(history))
+    try:
+        os.makedirs(directory, exist_ok=True)
+        tmp = meta_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as file:
+            json.dump(
+                {"turns": stats[0], "messages": stats[1], "updated_at": int(time.time())},
+                file,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        os.replace(tmp, meta_path)
+    except OSError:
+        pass
+    return stats
+
+
+def _preload_core_state(key: SessionKey) -> tuple[list[Any], list[str], bool]:
+    history = read_history_file(os.path.join(key.directory, "history.json")) or []
+    tasks = read_tasks_file(os.path.join(key.directory, "tasks.json")) or []
+    pending = (
+        bool(config.others.get("agent_profile_switch_summary", True))
+        and AgentCore.history_turn_count(history) > 0
+        and history_needs_profile_summary(os.path.join(key.directory, "history.json"))
+    )
+    return history, tasks, pending
 
 
 class SessionManager:
@@ -58,6 +102,9 @@ class SessionManager:
         self.actions = actions
         self.api_manager = api_manager or ApiProfileManager.load(config.others)
         self.cores: dict[SessionKey, AgentCore] = {}
+        self._loading_locks: dict[SessionKey, asyncio.Lock] = {}
+        self._contexts_cache: dict[SessionKey, tuple[int, int]] | None = None
+        self._contexts_cached_at = 0.0
         self._cleanup_task: asyncio.Task[None] | None = None
         self.sys_requests: dict[str, SysRequest] = {}  # 待回调的系统请求(request_id -> 记录)
         self.shared_memory = MemoryStore(
@@ -113,7 +160,12 @@ class SessionManager:
                 del self.cores[key]
             logger.info(f"已释放空闲上下文 {key.value}(空闲超过 {idle_hours:g} 小时)")
 
-    def _create_core(self, key: SessionKey, role: Literal["main", "system"] = "main") -> AgentCore:
+    def _create_core(
+        self,
+        key: SessionKey,
+        role: Literal["main", "system"] = "main",
+        preloaded: tuple[list[Any], list[str], bool] | None = None,
+    ) -> AgentCore:
         os.makedirs(key.directory, exist_ok=True)
         self._ensure_cleanup_task()
         core = AgentCore(
@@ -127,9 +179,14 @@ class SessionManager:
             session_key=key,
             session_manager=self,
             shared_memory=self.shared_memory,
+            preloaded_history=preloaded[0] if preloaded is not None else None,
+            preloaded_tasks=preloaded[1] if preloaded is not None else None,
+            preloaded_profile_summary_pending=preloaded[2] if preloaded is not None else None,
         )
         core.last_used = time.monotonic()
         self.cores[key] = core
+        if key.scene_type != "system" and self._contexts_cache is not None:
+            self._contexts_cache[key] = (core.turn_count(), len(core.history))
         return core
 
     def _migrate_legacy_history(self) -> None:
@@ -166,9 +223,11 @@ class SessionManager:
         except (OSError, json.JSONDecodeError):
             logger.warning("迁移旧 Agent 全局历史失败: " + traceback.format_exc())
 
-    def _discover_contexts(self) -> dict[SessionKey, tuple[int, int]]:
+    def _discover_contexts_sync(self) -> dict[SessionKey, tuple[int, int]]:
         stats: dict[SessionKey, tuple[int, int]] = {
-            key: (core.turn_count(), len(core.history)) for key, core in self.cores.items() if key.scene_type != "system"
+            key: (core.turn_count(), len(core.history))
+            for key, core in self.cores.items()
+            if key.scene_type != "system"
         }
         if not os.path.isdir(SESSIONS_PATH):
             return stats
@@ -180,15 +239,21 @@ class SessionManager:
             key = SessionKey(scene_type, int(match.group(2)))
             if key in stats:
                 continue
-            history: list[Any]
-            try:
-                with open(os.path.join(key.directory, "history.json"), encoding="utf-8") as file:
-                    loaded = json.load(file)
-                history = loaded if isinstance(loaded, list) else []
-            except (OSError, json.JSONDecodeError):
-                history = []
-            stats[key] = (AgentCore.history_turn_count(history), len(history))
+            stats[key] = _context_stats(key.directory)
         return stats
+
+    async def _discover_contexts(self) -> dict[SessionKey, tuple[int, int]]:
+        now = time.monotonic()
+        if self._contexts_cache is not None and now - self._contexts_cached_at < 2.0:
+            cached = dict(self._contexts_cache)
+            for key, core in self.cores.items():
+                if key.scene_type != "system":
+                    cached[key] = (core.turn_count(), len(core.history))
+            return cached
+        contexts = await asyncio.to_thread(self._discover_contexts_sync)
+        self._contexts_cache = contexts
+        self._contexts_cached_at = time.monotonic()
+        return dict(contexts)
 
     def get_core(self, scene_type: Literal["group", "private"], scene_id: int) -> AgentCore:
         key = SessionKey(scene_type, scene_id)
@@ -201,13 +266,35 @@ class SessionManager:
         core.sub_manager = self.owner.sub_manager
         return core
 
+    async def aget_core(self, scene_type: Literal["group", "private"], scene_id: int) -> AgentCore:
+        key = SessionKey(scene_type, scene_id)
+        core = self.cores.get(key)
+        if core is not None and not core._evicting:
+            core.last_used = time.monotonic()
+            return core
+        lock = self._loading_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            core = self.cores.get(key)
+            if core is not None and not core._evicting:
+                core.last_used = time.monotonic()
+                return core
+            preloaded = await asyncio.to_thread(_preload_core_state, key)
+            core = self._create_core(key, preloaded=preloaded)
+            core.sub_manager = self.owner.sub_manager
+            return core
+
     def core_for_key(self, key: SessionKey) -> AgentCore:
         if key.scene_type == "system":
             return self.system_core
         return self.get_core(key.scene_type, key.scene_id)
 
+    async def _acore_for_key(self, key: SessionKey) -> AgentCore:
+        if key.scene_type == "system":
+            return self.system_core
+        return await self.aget_core(key.scene_type, key.scene_id)
+
     async def list_contexts(self) -> str:
-        contexts = self._discover_contexts()
+        contexts = await self._discover_contexts()
         lines = ["Main 上下文:"]
         main_items = sorted(contexts.items(), key=self._sort_context)
         if not main_items:
@@ -221,7 +308,7 @@ class SessionManager:
             key = SessionKey.parse(target)
         except ValueError as e:
             return repr(e)
-        core = self.core_for_key(key)
+        core = await self._acore_for_key(key)
         return (
             f"上下文 {key.value}: {core.turn_count()} 轮, {len(core.history)} 条历史, "
             f"状态={'处理中' if core.working else '空闲'}"
@@ -238,7 +325,7 @@ class SessionManager:
             return "count 必须在 1 到 50 之间"
         if direction not in ("backward", "forward"):
             return "direction 必须为 backward 或 forward"
-        turns = self.core_for_key(key).history_turns()
+        turns = (await self._acore_for_key(key)).history_turns()
         if not turns:
             return f"上下文 {key.value} 暂无会话轮次"
         pivot = len(turns) if anchor is None else anchor
@@ -288,7 +375,7 @@ class SessionManager:
             payload=payload,
             source=source.value,
         )
-        target_core = self.core_for_key(target_key)
+        target_core = await self._acore_for_key(target_key)
         target_core.inject_notice(event)
         await target_core.save()
         label = f"，request_id={request_id}" if request_id else ""
@@ -463,7 +550,7 @@ class SessionManager:
         self_id: int | None = None,
         reply_message_id: str | None = None,
     ) -> str:
-        core = self.core_for_key(target)
+        core = await self._acore_for_key(target)
         turn_count = core.turn_count()
         if not turn_count:
             return f"上下文 {target.value} 暂无可总结内容"
@@ -509,7 +596,7 @@ class SessionManager:
     async def _replace_summary_impl(self, key: SessionKey, content: str, through_turn: int) -> str:
         if key.scene_type == "system":
             return "不能替换 System Context 自身摘要"
-        core = self.core_for_key(key)
+        core = await self._acore_for_key(key)
         await core._acquire_processing_slot()
         try:
             user_indexes = [

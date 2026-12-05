@@ -12,6 +12,7 @@
 """
 
 import calendar
+import functools
 import json
 import logging
 import math
@@ -20,6 +21,7 @@ import re
 import threading
 import time
 from collections import Counter
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -33,7 +35,6 @@ except ImportError:  # pragma: no cover
 MODEL_NAME = "BAAI/bge-small-zh-v1.5"
 DIM = 512
 
-_LOCK = threading.Lock()
 _LOGGER = logging.getLogger(__name__)
 _SHARED_MODEL: Any = None
 _MODEL_FAILED = False
@@ -44,6 +45,20 @@ _EMBED_LOCK = threading.Lock()
 def release_shared_model() -> None:
     global _SHARED_MODEL
     _SHARED_MODEL = None
+    _embed_query_cached.cache_clear()
+
+
+@functools.lru_cache(maxsize=256)
+def _embed_query_cached(text: str) -> bytes | None:
+    model = _SHARED_MODEL
+    if model is None:
+        return None
+    with _EMBED_LOCK:
+        vector = np.asarray(next(iter(model.embed([text]))), dtype=np.float32)
+    norm = float(np.linalg.norm(vector))
+    if norm:
+        vector = vector / norm
+    return vector.astype(np.float32, copy=False).tobytes()
 
 
 RRF_K = 60  # RRF 融合阻尼常数
@@ -241,19 +256,32 @@ def _extract_time_window(query: str, now: float) -> tuple[int, int, float, bool]
     return start, end, weight, len(residual) <= 1
 
 
+@dataclass(frozen=True)
+class _MemorySnapshot:
+    entries: tuple[dict[str, Any], ...]
+    vecs: np.ndarray | None
+    docs: tuple[frozenset[str], ...]
+    df: dict[str, int]
+
+
 class MemoryStore:
     def __init__(self, path: str, limit: int = 500) -> None:
         self.path = path  # 不带扩展名;json/npz 由它派生
         self.limit = max(1, limit)
+        self._lock = threading.RLock()
+        self._persist_lock = threading.Lock()
         self.entries: list[dict[str, Any]] = []
         self.vecs: np.ndarray | None = None  # (N, DIM) float32,已归一化
         self._model: Any = None
         self._bm25_only = False
         self._next_id = 1
-        self._mutations = 0  # entries 变更计数,驱动分词缓存失效
-        self._token_cache: tuple[int, list[set[str]], dict[str, int]] | None = None
+        self._mutations = 0
+        self._docs: list[frozenset[str]] = []
+        self._df: Counter[str] = Counter()
+        self._snapshot = _MemorySnapshot((), None, (), {})
         self._load()
-        self._mutations += 1
+        self._rebuild_token_index_locked()
+        self._publish_snapshot_locked()
 
     # ------------------------------------------------------------------ #
     # 持久化
@@ -264,6 +292,37 @@ class MemoryStore:
 
     def _npz_path(self) -> str:
         return self.path + ".npz"
+
+    @staticmethod
+    def _tokens(text: str) -> frozenset[str]:
+        return frozenset(jieba.lcut(text)) if jieba is not None else frozenset()
+
+    def _rebuild_token_index_locked(self) -> None:
+        self._docs = [self._tokens(str(entry.get("text") or "")) for entry in self.entries]
+        self._df = Counter(token for document in self._docs for token in document)
+
+    def _publish_snapshot_locked(self) -> None:
+        vecs = self.vecs.copy() if self.vecs is not None else None
+        if vecs is not None:
+            vecs.setflags(write=False)
+        self._snapshot = _MemorySnapshot(
+            entries=tuple(dict(entry) for entry in self.entries),
+            vecs=vecs,
+            docs=tuple(self._docs),
+            df=dict(self._df),
+        )
+
+    def _add_token_document_locked(self, text: str) -> None:
+        document = self._tokens(text)
+        self._docs.append(document)
+        self._df.update(document)
+
+    def _remove_token_document_locked(self, index: int) -> None:
+        document = self._docs.pop(index)
+        self._df.subtract(document)
+        for token in document:
+            if self._df[token] <= 0:
+                self._df.pop(token, None)
 
     def _load(self) -> None:
         try:
@@ -293,16 +352,20 @@ class MemoryStore:
                 pass
 
     def _persist(self) -> None:
-        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        tmp_json = self._json_path() + ".tmp"
-        with open(tmp_json, "w", encoding="utf-8") as f:
-            json.dump(self.entries, f, indent=2, ensure_ascii=False)
-        os.replace(tmp_json, self._json_path())
-        if self.vecs is not None and len(self.vecs) == len(self.entries):
-            tmp_npz = self._npz_path() + ".tmp"
-            with open(tmp_npz, "wb") as f:
-                np.savez(f, vecs=self.vecs)  # 传文件对象避免 np.savez 自动追加 .npz 扩展名
-            os.replace(tmp_npz, self._npz_path())
+        with self._persist_lock:
+            with self._lock:
+                entries = list(self.entries)
+                vecs = self.vecs.copy() if self.vecs is not None else None
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            tmp_json = self._json_path() + ".tmp"
+            with open(tmp_json, "w", encoding="utf-8") as file:
+                json.dump(entries, file, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp_json, self._json_path())
+            if vecs is not None and len(vecs) == len(entries):
+                tmp_npz = self._npz_path() + ".tmp"
+                with open(tmp_npz, "wb") as file:
+                    np.savez(file, vecs=vecs)
+                os.replace(tmp_npz, self._npz_path())
 
     # ------------------------------------------------------------------ #
     # 模型
@@ -364,40 +427,40 @@ class MemoryStore:
     # ------------------------------------------------------------------ #
 
     def _doc_tokens(self) -> list[set[str]]:
-        """jieba 分词缓存;entries 增删后按 _mutations 自动失效重建。"""
-        if jieba is None or not self.entries:
-            return []
-        if self._token_cache is not None and self._token_cache[0] == self._mutations:
-            return self._token_cache[1]
-        docs = [set(jieba.lcut(e["text"])) for e in self.entries]
-        document_frequency = Counter(token for document in docs for token in document)
-        self._token_cache = (self._mutations, docs, dict(document_frequency))
-        return docs
+        return [set(document) for document in self._snapshot.docs]
 
-    def _vector_ranking(self, text: str) -> list[int] | None:
-        """向量臂:查询嵌入与全部条目求余弦,返回下标降序排名;向量不可用时 None。"""
-        if self.vecs is None or len(self.vecs) != len(self.entries):
+    def _query_vector(self, text: str) -> np.ndarray | None:
+        if not self._ensure_model():
             return None
-        qv = self._embed([text])
+        try:
+            raw = _embed_query_cached(text)
+        except Exception as exc:
+            _LOGGER.warning("fastembed query embedding failed; falling back to BM25: %r", exc)
+            return None
+        return np.frombuffer(raw, dtype=np.float32).copy() if raw is not None else None
+
+    def _vector_ranking(self, text: str, snapshot: _MemorySnapshot) -> list[int] | None:
+        """向量臂:查询嵌入与全部条目求余弦,返回下标降序排名;向量不可用时 None。"""
+        if snapshot.vecs is None or len(snapshot.vecs) != len(snapshot.entries):
+            return None
+        qv = self._query_vector(text)
         if qv is None:
             return None
-        scores = self.vecs @ qv[0]
+        scores = snapshot.vecs @ qv
         return [int(i) for i in np.argsort(-scores, kind="stable")]
 
-    def _bm25_ranking(self, query: str) -> list[int]:
+    def _bm25_ranking(self, query: str, snapshot: _MemorySnapshot) -> list[int]:
         """BM25 臂:jieba 分词 + IDF 加权词频,返回下标降序排名(不再只是降级兜底)。"""
-        if jieba is None or not self.entries:
+        if jieba is None or not snapshot.entries:
             return []
         try:
             q_tokens = set(jieba.lcut(query))
             if not q_tokens:
                 return []
-            n = len(self.entries)
-            docs = self._doc_tokens()
-            document_frequency = self._token_cache[2] if self._token_cache is not None else {}
-            idf = {t: math.log(1 + n / (1 + document_frequency.get(t, 0))) for t in q_tokens}
+            n = len(snapshot.entries)
+            idf = {t: math.log(1 + n / (1 + snapshot.df.get(t, 0))) for t in q_tokens}
             scored: list[tuple[int, float]] = []
-            for i, d in enumerate(docs):
+            for i, d in enumerate(snapshot.docs):
                 s = sum(idf[t] for t in q_tokens if t in d)
                 if s > 0:
                     scored.append((i, s))
@@ -415,32 +478,34 @@ class MemoryStore:
         按窗口内时间倒序返回。两臂都无命中(模型不可用且无关键词重叠)时返回空。
         """
         top_k = max(1, top_k)
-        if not self.entries:
+        snapshot = self._snapshot
+        if not snapshot.entries:
             return []
         window = _extract_time_window(text, time.time())
         if window is not None and window[3]:
             start, end = window[0], window[1]
-            in_window = [i for i, e in enumerate(self.entries) if start <= int(e.get("ts", 0)) <= end]
-            in_window.sort(key=self._entry_ts, reverse=True)
-            return [(self.entries[i], 0.0) for i in in_window[:top_k]]
+            in_window = [i for i, e in enumerate(snapshot.entries) if start <= int(e.get("ts", 0)) <= end]
+
+            def timestamp(index: int) -> int:
+                return int(snapshot.entries[index].get("ts", 0))
+
+            in_window.sort(key=timestamp, reverse=True)
+            return [(dict(snapshot.entries[i]), 0.0) for i in in_window[:top_k]]
         arms: list[list[int]] = []
-        vec_arm = self._vector_ranking(text)
+        vec_arm = self._vector_ranking(text, snapshot)
         if vec_arm is not None:
             arms.append(vec_arm)
-        bm25_arm = self._bm25_ranking(text)
+        bm25_arm = self._bm25_ranking(text, snapshot)
         if bm25_arm:
             arms.append(bm25_arm)
         scores = _rrf_fuse(arms)
         if window is not None:
             start, end, weight = window[0], window[1], window[2]
             for i in scores:
-                if start <= int(self.entries[i].get("ts", 0)) <= end:
+                if start <= int(snapshot.entries[i].get("ts", 0)) <= end:
                     scores[i] *= 1.0 + weight
         ranked = sorted(scores.items(), key=_score_rank_key)
-        return [(self.entries[i], float(s)) for i, s in ranked[:top_k]]
-
-    def _entry_ts(self, index: int) -> int:
-        return int(self.entries[index].get("ts", 0))
+        return [(dict(snapshot.entries[i]), float(s)) for i, s in ranked[:top_k]]
 
     def query(self, text: str, top_k: int = 5) -> list[tuple[str, float]]:
         """兼容旧接口:仅返回 [(text, score)];需要条目元数据(ts/id)时用 query_entries。"""
@@ -461,11 +526,15 @@ class MemoryStore:
         text = text.strip()
         if not text:
             raise ValueError("记忆内容不能为空")
-        with _LOCK:
+        with self._lock:
             for e in self.entries:
                 if e["text"] == text:
                     return int(e["id"])
-            vec = self._embed([text])
+        vec = self._embed([text])
+        with self._lock:
+            for entry in self.entries:
+                if entry["text"] == text:
+                    return int(entry["id"])
             mem_id = self._next_id
             self._next_id += 1
             entry = {"id": mem_id, "text": text[:500], "ts": int(time.time())}
@@ -473,37 +542,50 @@ class MemoryStore:
                 entry.update(extra)
             self.entries.append(entry)
             self._after_add_locked(entry)
+            self._add_token_document_locked(str(entry["text"]))
             if vec is not None:
                 self.vecs = vec if self.vecs is None else np.vstack([self.vecs, vec])
             while len(self.entries) > self.limit:
                 removed = self.entries.pop(0)
                 self._after_delete_locked(removed)
+                self._remove_token_document_locked(0)
                 if self.vecs is not None:
                     self.vecs = self.vecs[1:]
-            self._persist()
             self._mutations += 1
-            return mem_id
+            self._publish_snapshot_locked()
+        self._persist()
+        return mem_id
 
     def delete(self, mem_id: int) -> bool:
         """删除指定 id 的记忆,返回是否删除成功。"""
-        with _LOCK:
+        with self._lock:
             for i, e in enumerate(self.entries):
                 if int(e.get("id", -1)) == mem_id:
                     self.entries.pop(i)
                     self._after_delete_locked(e)
+                    self._remove_token_document_locked(i)
                     if self.vecs is not None:
                         self.vecs = np.delete(self.vecs, i, axis=0)
-                    self._persist()
                     self._mutations += 1
-                    return True
-            return False
+                    self._publish_snapshot_locked()
+                    break
+            else:
+                return False
+        self._persist()
+        return True
 
     def list_all(self, limit: int = 20) -> list[dict[str, Any]]:
-        return [dict(e) for e in self.entries[-max(1, limit) :]]
+        return [dict(entry) for entry in self._snapshot.entries[-max(1, limit) :]]
 
     def count(self) -> int:
-        return len(self.entries)
+        return len(self._snapshot.entries)
 
     def is_ready(self) -> bool:
         """向量模型是否可用(False = 当前是 BM25 降级)。"""
         return not self._bm25_only and (self._model is not None or _SHARED_MODEL is not None)
+
+    def warmup(self) -> bool:
+        """Load jieba and the shared embedding model outside the event loop."""
+        if jieba is not None:
+            jieba.initialize()
+        return self._ensure_model()

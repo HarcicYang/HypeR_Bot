@@ -76,10 +76,6 @@ config = configurator.BotConfig.get("hyper-bot")
 logger = hyperogger.Logger()
 logger.set_level(config.log_level)
 
-# 全局 LLM 调用并发上限(config.others.agent_max_concurrency,0=不限;防止多 core 同时请求触发 API 限流)
-_concurrency_limit: int = int(config.others.get("agent_max_concurrency") or 0)
-_semaphore: asyncio.Semaphore | None = None
-
 # 中止命令(.ag.st):常规权限档下可用;当前处理超过阈值秒数后,对所有人生效
 _STOP_OPEN_AFTER: float = 10.0
 
@@ -97,15 +93,6 @@ def _stop_open_after() -> float:
     except (TypeError, ValueError):
         return _STOP_OPEN_AFTER
     return value if value > 0 else _STOP_OPEN_AFTER
-
-
-def _acquire_semaphore() -> asyncio.Semaphore | None:
-    global _semaphore
-    if _concurrency_limit <= 0:
-        return None
-    if _semaphore is None:
-        _semaphore = asyncio.Semaphore(_concurrency_limit)
-    return _semaphore
 
 
 # --------------------------------------------------------------------------- #
@@ -400,6 +387,25 @@ _SubAgent = SubAgent
 _white: dict[int, set[int]] = {int(k): set(v) for k, v in (config.others.get("agent_white") or {}).items()}
 
 
+def _has_group_white(gid: int) -> bool:
+    return bool(_white.get(gid))
+
+
+def _in_group_white(gid: int, uid: int) -> bool:
+    return uid in (_white.get(gid) or ())
+
+
+def _is_command_event(event: Any) -> bool:
+    if not isinstance(event, MessageReceivedEvent):
+        return False
+    for segment in event.message:
+        if isinstance(segment, Text):
+            text = segment.text.lstrip()
+            return text.startswith((".agent", ".ag"))
+        return False
+    return False
+
+
 def _uid_of(event: Any) -> int | None:
     value = getattr(event, "user_id", None)
     return int(value) if value is not None else None
@@ -448,6 +454,7 @@ class _Agent:
         self.sub_manager: _SubAgentManager | None = None
         self.api_wizard: _ApiProfileWizard | None = None
         self.heartbeat_task: asyncio.Task[Any] | None = None
+        self.memory_warmup_task: asyncio.Task[Any] | None = None
         self.acted = 0
 
     def shutdown(self) -> None:
@@ -455,6 +462,9 @@ class _Agent:
         if self.heartbeat_task is not None:
             self.heartbeat_task.cancel()
             self.heartbeat_task = None
+        if self.memory_warmup_task is not None:
+            self.memory_warmup_task.cancel()
+            self.memory_warmup_task = None
         for collector in self.collectors.values():
             if collector.doing_task is not None:
                 collector.doing_task.cancel()
@@ -468,22 +478,32 @@ class _Agent:
         except RuntimeError:
             return
         from modules import browserless
+        from modules.AgentRuntime.content_store import clear_hot_text_cache
         from modules.AgentRuntime.core import clear_image_uri_cache
         from modules.AgentRuntime.genai_client import aclose_genai_clients
+        from modules.AgentRuntime.image_cache import aclose as aclose_image_cache
         from modules.AgentRuntime.image_cache import clear_cache
         from modules.AgentRuntime.sticker_store import release_sticker_store
-        from modules.AgentTools import deepseek_web, github_tools, webpage_tools
+        from modules.AgentTools import deepseek_web, document_tools, github_tools, webpage_tools
         from modules.AgentTools.memory_store import release_shared_model
 
         closers = [
             self.api_manager.aclose(),
             browserless.aclose(),
             deepseek_web.aclose(),
+            document_tools.aclose(),
             github_tools.aclose(),
             webpage_tools.aclose(),
+            aclose_image_cache(),
             aclose_genai_clients(),
         ]
-        clearers = (clear_cache, clear_image_uri_cache, release_shared_model, release_sticker_store)
+        clearers = (
+            clear_cache,
+            clear_image_uri_cache,
+            clear_hot_text_cache,
+            release_shared_model,
+            release_sticker_store,
+        )
         loop.create_task(self._close_runtime_resources(closers, clearers))
 
     async def _close_runtime_resources(
@@ -501,11 +521,7 @@ class _Agent:
 
     @staticmethod
     def _group_white(gid: int) -> set[int]:
-        s = _white.get(gid)
-        if s is None:
-            s = set()
-            _white[gid] = s
-        return s
+        return _white.setdefault(gid, set())
 
     @staticmethod
     def _save_white() -> None:
@@ -590,18 +606,17 @@ class _Agent:
         logger.info(f"人设「{name}」的 inject_master 已设置为 {enabled}")
         return f"人设「{name}」的 inject_master 已{'开启' if enabled else '关闭'}"
 
-    def _core_for_event(self, event: MessageReceivedEvent) -> _AgentCore:
+    async def _acore_for_event(self, event: MessageReceivedEvent) -> _AgentCore:
         assert self.session_manager is not None
         if event.scene_type == SceneType.GROUP:
-            return self.session_manager.get_core("group", int(event.scene_id))
+            return await self.session_manager.aget_core("group", int(event.scene_id))
         assert event.user_id is not None
-        return self.session_manager.get_core("private", int(event.user_id))
+        return await self.session_manager.aget_core("private", int(event.user_id))
 
-    def _core_for_key(self, stype: Literal["grp", "usr"], sid: int) -> _AgentCore | None:
-        """按收集器场景取当前核心(惰性解析,可能被空闲回收后重建)。"""
+    async def _acore_for_key(self, stype: Literal["grp", "usr"], sid: int) -> _AgentCore | None:
         if self.session_manager is None:
             return None
-        return self.session_manager.get_core("group" if stype == "grp" else "private", sid)
+        return await self.session_manager.aget_core("group" if stype == "grp" else "private", sid)
 
     def _perm_of(self, uid: int | None, gid: int | None, group_role: str | None = None) -> PermGroup:
         """权限档位:主人 → bot_owner;群主/管理员 → any_admin;白名单 → whitelist。"""
@@ -611,7 +626,7 @@ class _Agent:
             return "bot_owner"
         if gid is not None and group_role in ("admin", "owner"):
             return "any_admin"
-        if gid is not None and uid in self._group_white(gid):
+        if gid is not None and _in_group_white(gid, uid):
             return "whitelist"
         return "member"
 
@@ -648,6 +663,8 @@ class _Agent:
             self.session_manager = _SessionManager(self, actions, api_manager=self.api_manager)
             self.session_manager.system_core.sub_manager = self.sub_manager
             self.api_wizard = _ApiProfileWizard(self.session_manager.api_manager)
+            if config.others.get("agent_memory_warmup", True) and self.memory_warmup_task is None:
+                self.memory_warmup_task = asyncio.create_task(self._warmup_memory())
             if config.others.get("agent_heartbeat") and self.heartbeat_task is None:
                 self.heartbeat_task = asyncio.create_task(self._heartbeat())
         if isinstance(event, MessageReceivedEvent):
@@ -661,31 +678,46 @@ class _Agent:
             else:
                 await self._on_private_notice(event)
 
+    async def _warmup_memory(self) -> None:
+        try:
+            manager = self.session_manager
+            if manager is not None:
+                await asyncio.to_thread(manager.shared_memory.warmup)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.warning("Agent 记忆模型预热失败: " + traceback.format_exc())
+
     async def _on_group(self, event: MessageReceivedEvent) -> None:
         if event.user_id is None:
             return
-        text = str(event.message).strip()
-        if text.startswith((".agent", ".ag")):
-            await self._cmd(event)
-            return
         gid = int(event.scene_id)
         uid = int(event.user_id)
-        if not _white.get(gid) and not event.is_mentioned:
+        if _is_command_event(event):
+            await self._cmd(event)
+            return
+        if not _has_group_white(gid) and not event.is_mentioned:
             # 没有任何白名单设置的群不缓存消息，bot_owner 也必须显式加入白名单。
             return
         key = SessionKey("group", gid)
-        col = self.collectors.setdefault(key, _Collector(gid, "grp", lambda: self._core_for_key("grp", gid)))
+        col = self.collectors.setdefault(key, _Collector(gid, "grp", lambda: self._acore_for_key("grp", gid)))
         if event.is_mentioned:
             await self._immediate(event)
             return
-        await col.append_passive(_event_repr(event))
-        if event.user_id not in self._group_white(gid):
+        if not _in_group_white(gid, uid):
             # 非白名单成员只进入 Collector buffer(不重置收集窗口),由白名单成员的
             # 下一条消息或被 @ 时的 _immediate 一并消费。
+            await col.append_passive(event)
             return
+        await col.append(event)
+        new_perm = self._perm_of(uid, gid, _role_of(event))
+        col.principal_id = uid
+        col.self_id = ModuleClass.self_id_of(event)
+        if PERM_LEVEL[new_perm] >= PERM_LEVEL[col.perm_group]:
+            col.perm_group = new_perm
         await col.start(
             uid,
-            self._perm_of(uid, gid, _role_of(event)),
+            new_perm,
             ModuleClass.self_id_of(event),
         )
 
@@ -725,7 +757,7 @@ class _Agent:
             return
         # 私聊不配置白名单:所有消息都走收集处理
         key = SessionKey("private", uid)
-        col = self.collectors.setdefault(key, _Collector(uid, "usr", lambda: self._core_for_key("usr", uid)))
+        col = self.collectors.setdefault(key, _Collector(uid, "usr", lambda: self._acore_for_key("usr", uid)))
         await col.append(event)
         await col.start(uid, self._perm_of(uid, None), ModuleClass.self_id_of(event))
 
@@ -751,10 +783,10 @@ class _Agent:
 
     async def _on_group_notice(self, event: SceneEvent) -> None:
         gid = int(event.scene_id)
-        if not _white.get(gid):
+        if not _has_group_white(gid):
             return
         key = SessionKey("group", gid)
-        col = self.collectors.setdefault(key, _Collector(gid, "grp", lambda: self._core_for_key("grp", gid)))
+        col = self.collectors.setdefault(key, _Collector(gid, "grp", lambda: self._acore_for_key("grp", gid)))
         actor = self._notice_actor(event)
         if self._notice_triggers(event):
             await self._immediate_event(
@@ -766,12 +798,12 @@ class _Agent:
                 ModuleClass.self_id_of(event),
             )
             return
-        await col.append_passive(_event_repr(event))
+        await col.append_passive(event)
 
     async def _on_private_notice(self, event: SceneEvent) -> None:
         uid = int(event.scene_id)
         key = SessionKey("private", uid)
-        col = self.collectors.setdefault(key, _Collector(uid, "usr", lambda: self._core_for_key("usr", uid)))
+        col = self.collectors.setdefault(key, _Collector(uid, "usr", lambda: self._acore_for_key("usr", uid)))
         actor = self._notice_actor(event)
         if self._notice_triggers(event):
             await self._immediate_event(
@@ -783,7 +815,7 @@ class _Agent:
                 ModuleClass.self_id_of(event),
             )
             return
-        await col.append_passive(_event_repr(event))
+        await col.append_passive(event)
 
     # -- 立即处理(被 @ / 主人私聊 / 高信号通知) --
 
@@ -809,8 +841,11 @@ class _Agent:
     ) -> None:
         key = SessionKey(ev_type, scene_id)
         stype: Literal["grp", "usr"] = "grp" if ev_type == "group" else "usr"
-        col = self.collectors.setdefault(key, _Collector(scene_id, stype, lambda: self._core_for_key(stype, scene_id)))
-        batch = list(col.buffer) + [event_data]
+        col = self.collectors.setdefault(
+            key,
+            _Collector(scene_id, stype, lambda: self._acore_for_key(stype, scene_id)),
+        )
+        batch = [item if isinstance(item, (str, dict)) else _event_repr(item) for item in col.buffer] + [event_data]
         col.buffer.clear()
         if col.doing_task is not None and not col.doing_task.done():
             col.doing_task.cancel()
@@ -820,7 +855,7 @@ class _Agent:
 
     async def _process(
         self,
-        batch: list[dict[str, Any]],
+        batch: list[Any],
         ev_type: Literal["group", "private"],
         scene_id: int,
         perm_group: PermGroup,
@@ -830,7 +865,7 @@ class _Agent:
         try:
             manager = self.session_manager
             assert manager is not None
-            core = manager.get_core(ev_type, scene_id)
+            core = await manager.aget_core(ev_type, scene_id)
             await core.event_handler(
                 event=batch,
                 ev_type=ev_type,
@@ -912,6 +947,8 @@ class _Agent:
                 action = "开启"
             else:
                 white.discard(target_uid)
+                if not white:
+                    _white.pop(gid, None)
                 action = "关闭"
             await asyncio.to_thread(self._save_white)
             if target_uid == uid:
@@ -921,8 +958,8 @@ class _Agent:
             await self._reply(event, msg)
         elif sub == "status":
             if gid is not None:
-                enabled = uid in self._group_white(gid)
-                total = len(self._group_white(gid))
+                enabled = uid is not None and _in_group_white(gid, uid)
+                total = len(_white.get(gid) or ())
                 msg = f"本群 Agent 自动处理：{'开启' if enabled else '关闭'}（白名单共 {total} 人）"
             else:
                 msg = "私聊 Agent 自动处理：开启（无需白名单）"
@@ -980,7 +1017,7 @@ class _Agent:
             if uid not in config.owner:
                 await self._reply(event, "仅主人可切换人设")
                 return
-            core = self._core_for_event(event)
+            core = await self._acore_for_event(event)
             manager = self.session_manager
             assert manager is not None and core.session_key is not None
             await self._reply(
@@ -997,17 +1034,19 @@ class _Agent:
             if not self._has_perm(event, "any_admin"):
                 await self._reply(event, "仅主人或当前群管理员/群主可管理上下文")
                 return
-            await self._reply(event, self._core_for_event(event).context_info())
+            core = await self._acore_for_event(event)
+            await self._reply(event, core.context_info())
         elif sub == "context.clear":
             if not self._has_perm(event, "any_admin"):
                 await self._reply(event, "仅主人或当前群管理员/群主可管理上下文")
                 return
-            await self._reply(event, await self._core_for_event(event).reset_history())
+            core = await self._acore_for_event(event)
+            await self._reply(event, await core.reset_history())
         elif sub == "context.summary":
             if not self._has_perm(event, "any_admin"):
                 await self._reply(event, "仅主人或当前群管理员/群主可管理上下文")
                 return
-            core = self._core_for_event(event)
+            core = await self._acore_for_event(event)
             assert self.session_manager is not None
             key = core.session_key
             assert key is not None
@@ -1071,7 +1110,7 @@ class _Agent:
 
         常规权限档默认 any_admin;当前处理已超过阈值(默认 10s)时对所有人开放。
         """
-        core = self._core_for_event(event)
+        core = await self._acore_for_event(event)
         elapsed = core.processing_elapsed()
         if elapsed is None:
             await self._reply(event, "当前没有正在进行的处理")
@@ -1366,12 +1405,13 @@ class _Agent:
 
     async def _reply(self, event: MessageReceivedEvent, text: str) -> None:
         message = Message(Quote(message_id=str(event.message_id)), Text(text=text))
-        core = self._core_for_event(event)
+        actions = self.actions
+        assert actions is not None
         if event.scene_type == SceneType.GROUP:
-            await core.bot_api.group(str(event.scene_id)).send(message)
+            await actions.group(str(event.scene_id)).send(message)
         else:
             if event.user_id is not None:
-                await core.bot_api.user(str(event.user_id)).send(message)
+                await actions.user(str(event.user_id)).send(message)
 
     # -- 心跳(可选,默认关闭) --
 
@@ -1415,6 +1455,18 @@ def unload() -> None:
 
 @ModuleClass.ModuleRegister.register(*_COLLECTED_EVENTS)
 class Module(ModuleClass.Module[Event]):
+    @override
+    @staticmethod
+    def filter(event: Any, allowed: list[Any]) -> bool:
+        if not ModuleClass.Module.filter(event, allowed):
+            return False
+        if isinstance(event, MessageReceivedEvent) and event.scene_type == SceneType.GROUP:
+            gid = int(event.scene_id)
+            return _has_group_white(gid) or event.is_mentioned or _is_command_event(event)
+        if isinstance(event, SceneEvent) and event.scene_type == SceneType.GROUP:
+            return _has_group_white(int(event.scene_id))
+        return True
+
     @override
     @staticmethod
     def info() -> ModuleClass.ModuleInfo:

@@ -24,13 +24,20 @@ def build_tools_section(role: str = "main") -> str:
     cached = _TOOLS_SECTION_CACHE.get(role)
     if cached is not None and cached[0] == ToolRegistry._version:
         return cached[1]
-    lines: list[str] = []
+    groups: dict[str, list[str]] = {}
+    group_by_name = {registration.name: registration.group for registration in ToolRegistry.registrations()}
     for tool in ToolRegistry.schema(role=role):
         function = tool["function"]
         name = function["name"]
         params = function.get("parameters", {}).get("properties", {})
         args = ", ".join(params.keys())
-        lines.append(f"- `{name}({args})` {function['description']}")
+        description = str(function.get("description") or "").strip()
+        summary = description.splitlines()[0] if description else ""
+        groups.setdefault(group_by_name.get(name, "other"), []).append(f"- `{name}({args})` {summary}")
+    lines: list[str] = []
+    for group in sorted(groups):
+        lines.append(f"[{group}]")
+        lines.extend(groups[group])
     result = "\n".join(lines)
     _TOOLS_SECTION_CACHE[role] = (ToolRegistry._version, result)
     return result

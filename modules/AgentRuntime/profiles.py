@@ -13,8 +13,12 @@ from hyperot import configurator
 config = configurator.BotConfig.get("hyper-bot")
 PROFILES_PATH = "./profiles.json"
 PROFILE_SWITCH_PATH = "./temps/agent_profile_switch.json"
+_PROFILE_CHECK_TTL = 2.0
 _PROFILE_CACHE_LOCK = threading.Lock()
 _PROFILE_CACHE: tuple[str, tuple[int, int] | None, str, dict[str, "AgentProfile"]] | None = None
+_PROFILE_LAST_CHECK = 0.0
+_SWITCH_CACHE: dict[str, Any] | None = None
+_SWITCH_CACHE_LOADED = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -41,13 +45,14 @@ def profile_to_value(profile: AgentProfile) -> dict[str, str | bool]:
 
 
 def save_profiles(profiles: dict[str, AgentProfile]) -> None:
-    global _PROFILE_CACHE
+    global _PROFILE_CACHE, _PROFILE_LAST_CHECK
     tmp = PROFILES_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({name: profile_to_value(p) for name, p in profiles.items()}, f, indent=2, ensure_ascii=False)
     os.replace(tmp, PROFILES_PATH)
     with _PROFILE_CACHE_LOCK:
         _PROFILE_CACHE = None
+        _PROFILE_LAST_CHECK = 0.0
 
 
 def _profile_signature() -> tuple[int, int] | None:
@@ -59,12 +64,21 @@ def _profile_signature() -> tuple[int, int] | None:
 
 
 def load_profiles(default_prompt: str) -> dict[str, AgentProfile]:
-    global _PROFILE_CACHE
+    global _PROFILE_CACHE, _PROFILE_LAST_CHECK
     path = os.path.abspath(PROFILES_PATH)
-    signature = _profile_signature()
+    now = time.monotonic()
     with _PROFILE_CACHE_LOCK:
         cached = _PROFILE_CACHE
+        if (
+            cached is not None
+            and cached[0] == path
+            and cached[2] == default_prompt
+            and now - _PROFILE_LAST_CHECK < _PROFILE_CHECK_TTL
+        ):
+            return dict(cached[3])
+        signature = _profile_signature()
         if cached is not None and cached[0] == path and cached[1] == signature and cached[2] == default_prompt:
+            _PROFILE_LAST_CHECK = now
             return dict(cached[3])
     try:
         with open(PROFILES_PATH, encoding="utf-8") as f:
@@ -76,6 +90,7 @@ def load_profiles(default_prompt: str) -> dict[str, AgentProfile]:
             if profiles:
                 with _PROFILE_CACHE_LOCK:
                     _PROFILE_CACHE = (path, signature, default_prompt, profiles)
+                    _PROFILE_LAST_CHECK = now
                 return dict(profiles)
     except (FileNotFoundError, json.JSONDecodeError):
         pass
@@ -85,6 +100,7 @@ def load_profiles(default_prompt: str) -> dict[str, AgentProfile]:
     signature = _profile_signature()
     with _PROFILE_CACHE_LOCK:
         _PROFILE_CACHE = (path, signature, default_prompt, fallback)
+        _PROFILE_LAST_CHECK = now
     return dict(fallback)
 
 
@@ -94,6 +110,7 @@ def current_profile_name() -> str:
 
 def mark_profile_switch(name: str) -> dict[str, Any]:
     """Persist the last global profile switch timestamp."""
+    global _SWITCH_CACHE, _SWITCH_CACHE_LOADED
     data = {"profile": name, "switched_at": time.time()}
     directory = os.path.dirname(PROFILE_SWITCH_PATH)
     if directory:
@@ -102,16 +119,30 @@ def mark_profile_switch(name: str) -> dict[str, Any]:
     with open(tmp, "w", encoding="utf-8") as file:
         json.dump(data, file, ensure_ascii=False, indent=2)
     os.replace(tmp, PROFILE_SWITCH_PATH)
+    with _PROFILE_CACHE_LOCK:
+        _SWITCH_CACHE = data
+        _SWITCH_CACHE_LOADED = True
     return data
 
 
 def load_profile_switch() -> dict[str, Any] | None:
+    global _SWITCH_CACHE, _SWITCH_CACHE_LOADED
+    with _PROFILE_CACHE_LOCK:
+        if _SWITCH_CACHE_LOADED:
+            return dict(_SWITCH_CACHE) if _SWITCH_CACHE is not None else None
     try:
         with open(PROFILE_SWITCH_PATH, encoding="utf-8") as file:
             data = json.load(file)
     except (FileNotFoundError, json.JSONDecodeError):
+        with _PROFILE_CACHE_LOCK:
+            _SWITCH_CACHE = None
+            _SWITCH_CACHE_LOADED = True
         return None
-    return data if isinstance(data, dict) else None
+    result = data if isinstance(data, dict) else None
+    with _PROFILE_CACHE_LOCK:
+        _SWITCH_CACHE = dict(result) if result is not None else None
+        _SWITCH_CACHE_LOADED = True
+    return dict(result) if result is not None else None
 
 
 def history_needs_profile_summary(history_path: str) -> bool:

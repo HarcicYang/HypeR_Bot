@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlparse
 
+import httpx
 from hyperot import configurator
-from hyperot.network import httpx_get
 
 from modules.AgentRuntime.document_reader import (
     MAX_DOCUMENT_BYTES,
@@ -27,6 +27,7 @@ from modules.AgentTools.info_tools import GEMINI_MODEL
 from modules.AgentTools.registry import AgentToolBase, ToolContext, tool
 
 config = configurator.BotConfig.get("hyper-bot")
+_CLIENT: httpx.AsyncClient | None = None
 
 IMAGE_MIME = {
     ".png": "image/png",
@@ -38,6 +39,25 @@ IMAGE_MIME = {
     ".tif": "image/tiff",
     ".tiff": "image/tiff",
 }
+
+
+def _client() -> httpx.AsyncClient:
+    global _CLIENT
+    if _CLIENT is None or _CLIENT.is_closed:
+        _CLIENT = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            timeout=httpx.Timeout(60),
+            follow_redirects=True,
+        )
+    return _CLIENT
+
+
+async def aclose() -> None:
+    global _CLIENT
+    client = _CLIENT
+    _CLIENT = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def _extract_data(result: Any) -> dict[str, Any]:
@@ -55,13 +75,24 @@ def _decode_data_uri(value: str) -> bytes | None:
 
 
 async def _download_url(url: str) -> bytes:
-    response = await httpx_get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=60)
-    if response.status_code != 200:
-        raise DocumentReadError(f"下载失败: HTTP {response.status_code}")
-    data = response.content
-    if len(data) > MAX_DOCUMENT_BYTES:
-        raise DocumentReadError(f"文件超过读取上限 ({MAX_DOCUMENT_BYTES // 1024 // 1024} MB)")
-    return data
+    async with _client().stream("GET", url, headers={"User-Agent": "Mozilla/5.0"}) as response:
+        if response.status_code != 200:
+            raise DocumentReadError(f"下载失败: HTTP {response.status_code}")
+        declared = response.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > MAX_DOCUMENT_BYTES:
+                    raise DocumentReadError(f"文件超过读取上限 ({MAX_DOCUMENT_BYTES // 1024 // 1024} MB)")
+            except ValueError:
+                pass
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.aiter_bytes():
+            total += len(chunk)
+            if total > MAX_DOCUMENT_BYTES:
+                raise DocumentReadError(f"文件超过读取上限 ({MAX_DOCUMENT_BYTES // 1024 // 1024} MB)")
+            chunks.append(chunk)
+        return b"".join(chunks)
 
 
 def _read_local_document(path: str) -> bytes:

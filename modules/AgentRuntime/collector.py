@@ -1,10 +1,11 @@
 """Buffered QQ message and notice collection for Agent contexts."""
 
 import asyncio
+import inspect
 import math
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any, Literal, Protocol, TypeGuard
 
@@ -43,7 +44,12 @@ def event_repr(event: Any) -> str:
     """Serialize an event for Agent history with its timestamp shown in local time."""
     timestamp = getattr(event, "timestamp", None)
     model_copy = getattr(event, "model_copy", None)
-    if isinstance(timestamp, datetime) and timestamp.tzinfo is not None and callable(model_copy):
+    if (
+        isinstance(timestamp, datetime)
+        and timestamp.tzinfo is not None
+        and timestamp.utcoffset() != timestamp.astimezone().utcoffset()
+        and callable(model_copy)
+    ):
         event = model_copy(update={"timestamp": timestamp.astimezone()})
     return repr(event)
 
@@ -68,7 +74,7 @@ class Collector:
         self,
         sid: int,
         stype: Literal["grp", "usr"],
-        resolve_core: Callable[[], EventHandlerCore | None],
+        resolve_core: Callable[[], EventHandlerCore | Awaitable[EventHandlerCore | None] | None],
     ) -> None:
         """resolve_core: 使用当前会话的 AgentCore(惰性解析)。
 
@@ -100,7 +106,7 @@ class Collector:
         self.perm_group: PermGroup = "member"
         self.self_id: int | None = None
 
-    def _timeline(self, events: list[str | dict[str, Any]]) -> str:
+    def _timeline(self, events: list[Any]) -> str:
         """把事件渲染为时间线文本;已折叠的摘要条目直接取其摘要正文。"""
         lines: list[str] = []
         for event in events:
@@ -159,12 +165,21 @@ class Collector:
         self.delay = max(min(self.delay, 16), 5)
 
     async def append(self, event: Any) -> None:
-        await self.append_batch([event_repr(event)])
+        await self.append_batch([event])
 
     async def append_passive(self, event_data: Any) -> None:
         """只把事件放进 buffer,不更新节奏、不重置收集窗口(供通知与非白名单消息使用)。"""
         self.buffer.append(event_data)
         self._maybe_compress()
+
+    @staticmethod
+    def _event_length(event: Any) -> int:
+        if isinstance(event, str):
+            return len(event)
+        message = getattr(event, "message", None)
+        if message is not None:
+            return len(str(message))
+        return len(str(event))
 
     async def append_batch(self, events: list[Any]) -> None:
         if not events:
@@ -174,7 +189,7 @@ class Collector:
         self._maybe_compress()
         now = time.time()
         latest = events[-1]
-        length = len(latest) if isinstance(latest, str) else len(repr(latest))
+        length = self._event_length(latest)
         if had_pending:
             self._update_delay(now - self.last_receive, length)
         else:
@@ -201,6 +216,8 @@ class Collector:
         try:
             await asyncio.sleep(self.delay)
             core = self._resolve_core()
+            if inspect.isawaitable(core):
+                core = await core
             if core is None:
                 # 核心暂不可用(管理器未就绪/被回收后尚不可建):保留 buffer,结束本窗口,
                 # 由后续消息重新拉起,不丢弃已缓存内容。
@@ -211,7 +228,8 @@ class Collector:
                     self.active = False
                 return
             self.replying = True
-            batch = list(self.buffer)
+            raw_batch = list(self.buffer)
+            batch = [item if isinstance(item, (str, dict)) else event_repr(item) for item in raw_batch]
             try:
                 await core.event_handler(
                     event=batch,
@@ -225,7 +243,7 @@ class Collector:
                 logger.error(traceback.format_exc())
             finally:
                 self.replying = False
-                batch_ids = {id(item) for item in batch}
+                batch_ids = {id(item) for item in raw_batch}
                 self.buffer = [item for item in self.buffer if id(item) not in batch_ids]
                 if self.buffer:
                     self.active = True

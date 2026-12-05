@@ -69,12 +69,7 @@ class AgentPerformanceTests(unittest.IsolatedAsyncioTestCase):
         history: list[dict[str, Any]] = [{"role": "system", "content": "system"}]
         for index in range(20):
             image_path = self.temp_dir / f"image-{index}.png"
-            image_path.write_bytes(
-                b"\x89PNG\r\n\x1a\n"
-                + index.to_bytes(4, "big")
-                + b"\x00\x00\x00\rIHDR"
-                + bytes(64)
-            )
+            image_path.write_bytes(b"\x89PNG\r\n\x1a\n" + index.to_bytes(4, "big") + b"\x00\x00\x00\rIHDR" + bytes(64))
             content = _event_content(image_path.as_uri()) if index < 10 else f"普通文本 {index}"
             history.append({"role": "user", "content": content})
             history.append({"role": "assistant", "content": "{}"})
@@ -171,8 +166,8 @@ class AgentPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([message["tool_call_id"] for message in tool_messages], [f"call-{i}" for i in range(3)])
         self.assertLess(elapsed, 0.2, f"三个 0.1s 工具串行执行耗时 {elapsed:.3f}s")
 
-    async def test_unsafe_tool_forces_whole_batch_to_stay_serial(self) -> None:
-        names = ["perf_serial_a", "perf_serial_b", "perf_serial_c"]
+    async def test_unsafe_tool_is_a_serial_barrier_before_parallel_wave(self) -> None:
+        names = ["perf_serial_a", "perf_serial_b", "perf_serial_c", "perf_serial_d"]
         original_tools = dict(ToolRegistry._tools)
         for index, name in enumerate(names):
             ToolRegistry._tools[name] = ToolRegistration(
@@ -185,7 +180,7 @@ class AgentPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 schema={"type": "object", "properties": {}},
                 required=[],
                 hints={},
-                parallel_safe=index != 1,
+                parallel_safe=index != 0,
             )
 
         core = _new_core()
@@ -240,7 +235,7 @@ class AgentPerformanceTests(unittest.IsolatedAsyncioTestCase):
 
         tool_messages = [message for message in core.history if message.get("role") == "tool"]
         self.assertEqual([message["name"] for message in tool_messages], names)
-        self.assertEqual(max_active, 1)
+        self.assertEqual(max_active, 3)
 
     async def test_memory_store_shares_embedding_model_and_retrieves_500_entries(self) -> None:
         class FakeEmbedding:
@@ -280,8 +275,9 @@ class AgentPerformanceTests(unittest.IsolatedAsyncioTestCase):
         store.vecs = np.zeros((500, 3), dtype=np.float32)
         store.vecs[42] = np.array([1.0, 0.0, 0.0], dtype=np.float32)
         store._next_id = 501
-        store._mutations += 1
-        store._embed = Mock(return_value=np.array([[1.0, 0.0, 0.0]], dtype=np.float32))
+        store._rebuild_token_index_locked()
+        store._publish_snapshot_locked()
+        store._bm25_only = True
         if memory_store.jieba is not None:
             list(memory_store.jieba.lcut("预热"))
 
@@ -445,7 +441,8 @@ class AgentPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 json.dumps({"cat": {"prompt": "第二版更长", "inject_master": False}}, ensure_ascii=False),
                 encoding="utf-8",
             )
-            updated = profiles_module.load_profiles("fallback")
+            with patch.object(profiles_module, "_PROFILE_LAST_CHECK", 0.0):
+                updated = profiles_module.load_profiles("fallback")
 
         self.assertEqual(updated["cat"].prompt, "第二版更长")
         self.assertFalse(updated["cat"].inject_master)

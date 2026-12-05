@@ -22,7 +22,7 @@ from hyperot import configurator
 from typing_extensions import override
 
 from modules.AgentRuntime.genai_client import get_genai_client
-from modules.AgentTools.memory_store import _LOCK, MemoryStore
+from modules.AgentTools.memory_store import MemoryStore
 
 config = configurator.BotConfig.get("hyper-bot")
 
@@ -112,10 +112,9 @@ class StickerStore(MemoryStore):
             self._by_md5.pop(md5, None)
 
     def _rebuild_indexes(self) -> None:
-        self._by_md5 = {
-            md5: entry for entry in self.entries if isinstance((md5 := entry.get("md5")), str) and md5
-        }
-        self._by_id = {int(entry["id"]): entry for entry in self.entries if "id" in entry}
+        with self._lock:
+            self._by_md5 = {md5: entry for entry in self.entries if isinstance((md5 := entry.get("md5")), str) and md5}
+            self._by_id = {int(entry["id"]): entry for entry in self.entries if "id" in entry}
 
     # ------------------------------------------------------------------ #
     # 增删查
@@ -133,8 +132,8 @@ class StickerStore(MemoryStore):
             return existed
         file_path = os.path.join(self.files_dir, f"{md5}{_guess_ext(raw)}")
         _atomic_write(file_path, raw)
-        before = len(self.entries)
-        oldest = self.entries[0] if before >= self.limit else None
+        with self._lock:
+            oldest = self.entries[0] if len(self.entries) >= self.limit else None
         mem_id = self.add(
             _index_text(keywords, desc, md5),
             extra={"file": file_path, "md5": md5, "adder": adder, "keywords": keywords, "desc": desc},
@@ -143,7 +142,7 @@ class StickerStore(MemoryStore):
         if entry is None:
             # 理论不可达（text 已按 md5 保证唯一）；不写半截元数据，文件保留可手动清理
             return {}
-        if oldest is not None and len(self.entries) <= before:
+        if oldest is not None and self._entry_by_id(int(oldest.get("id", -1))) is None:
             _unlink(oldest.get("file"))  # 超量淘汰：回收最旧条目的图片
         return entry
 
@@ -158,13 +157,13 @@ class StickerStore(MemoryStore):
         return entry
 
     def get(self, sticker_id: int) -> dict[str, Any] | None:
-        with _LOCK:
+        with self._lock:
             return self._by_id.get(int(sticker_id))
 
     def find_by_md5(self, raw: bytes) -> dict[str, Any] | None:
         """按图片内容查已收藏条目（重复收藏时跳过描述生成）。"""
         md5 = hashlib.md5(raw).hexdigest()
-        with _LOCK:
+        with self._lock:
             return self._by_md5.get(md5)
 
     def search(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
@@ -174,14 +173,16 @@ class StickerStore(MemoryStore):
 
     def list_recent(self, limit: int = 10) -> list[dict[str, Any]]:
         """按收藏时间倒序返回最近条目。"""
-        return [dict(entry) for entry in reversed(self.entries[-max(1, limit) :])]
+        with self._lock:
+            return [dict(entry) for entry in reversed(self.entries[-max(1, limit) :])]
 
     # ------------------------------------------------------------------ #
     # 内部
     # ------------------------------------------------------------------ #
 
     def _entry_by_id(self, sticker_id: int) -> dict[str, Any] | None:
-        return self._by_id.get(sticker_id)
+        with self._lock:
+            return self._by_id.get(sticker_id)
 
 
 async def describe_sticker_image(raw: bytes, hint: str = "") -> str:

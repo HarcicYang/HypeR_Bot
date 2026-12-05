@@ -16,14 +16,15 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from modules.AgentTools.registry import AgentToolBase, ToolContext, tool
 
 WORKDIR = "./temps/agent_code/"
-WRAPPER_NAME = "_wrapper.py"
 TIMEOUT = 15
 _MEM_LIMIT = 512 * 1024 * 1024  # RLIMIT_AS: 512MB
 _FSIZE_LIMIT = 10 * 1024 * 1024  # RLIMIT_FSIZE: 10MB
+_BWRAP_PATH = shutil.which("bwrap")
 
 # AST 黑名单(尽力防御,可被绕过;真正的边界是 bwrap / 进程隔离)
 FORBIDDEN_MODULES = {
@@ -117,7 +118,9 @@ def _run_bwrap(bwrap: str, code: str, env: dict[str, str], workdir_abs: str) -> 
         "--die-with-parent",
         "--new-session",
         sys.executable,
-        os.path.join(workdir_abs, WRAPPER_NAME),
+        "-I",
+        "-c",
+        WRAPPER,
     ]
     proc = subprocess.run(
         cmd,
@@ -146,7 +149,7 @@ def _run_direct(code: str, env: dict[str, str], workdir_abs: str) -> str:
 
     preexec = _limits if sys.platform == "linux" else None
     proc = subprocess.run(
-        [sys.executable, os.path.join(workdir_abs, WRAPPER_NAME)],
+        [sys.executable, "-I", "-c", WRAPPER],
         input=code.encode(),
         cwd=workdir_abs,
         env=env,
@@ -163,21 +166,19 @@ def _execute_code(code: str) -> str:
     if err:
         return err
     os.makedirs(WORKDIR, exist_ok=True)
-    workdir_abs = os.path.abspath(WORKDIR)
-    with open(os.path.join(workdir_abs, WRAPPER_NAME), "w", encoding="utf-8") as f:
-        f.write(WRAPPER)
     env = _minimal_env()
-    bwrap = shutil.which("bwrap")
-    try:
-        if sys.platform == "linux" and bwrap:
-            return _run_bwrap(bwrap, code, env, workdir_abs)
-        return _run_direct(code, env, workdir_abs)
-    except subprocess.TimeoutExpired:
-        return "（执行超时，已终止进程）"
-    except FileNotFoundError:
-        return "（无法启动沙箱进程）"
-    except Exception as e:
-        return f"（沙箱执行失败: {e}）"
+    with tempfile.TemporaryDirectory(prefix="run_", dir=WORKDIR) as tempdir:
+        workdir_abs = os.path.abspath(tempdir)
+        try:
+            if sys.platform == "linux" and _BWRAP_PATH:
+                return _run_bwrap(_BWRAP_PATH, code, env, workdir_abs)
+            return _run_direct(code, env, workdir_abs)
+        except subprocess.TimeoutExpired:
+            return "（执行超时，已终止进程）"
+        except FileNotFoundError:
+            return "（无法启动沙箱进程）"
+        except Exception as e:
+            return f"（沙箱执行失败: {e}）"
 
 
 class CodeTools(AgentToolBase):
