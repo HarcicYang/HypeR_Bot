@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import statistics
 import sys
@@ -14,24 +16,22 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from cfgr.manager import Serializers
-from hyperot import configurator
 from PIL import Image, ImageChops, ImageStat
-
-try:
-    configurator.BotConfig.get("hyper-bot")
-except KeyError:
-    configurator.BotConfig.load_from("config.json", Serializers.JSON, "hyper-bot")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from modules import bili_renderer as renderer  # noqa: E402
-from tests.test_bili_renderer_perf import (  # noqa: E402
-    FIXTURE_PATH,
-    clear_render_caches,
-    make_render_inputs,
-)
+with contextlib.redirect_stdout(io.StringIO()):
+    from cfgr.manager import Serializers
+    from hyperot import configurator
+
+    try:
+        configurator.BotConfig.get("hyper-bot")
+    except KeyError:
+        configurator.BotConfig.load_from("config.json", Serializers.JSON, "hyper-bot")
+
+    from modules import bili_renderer as renderer
+    from tests.test_bili_renderer_perf import FIXTURE_PATH, clear_render_caches, make_render_inputs
 
 
 def _mean_diff(jpeg: bytes, reference: Image.Image) -> float:
