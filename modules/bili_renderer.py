@@ -6,7 +6,7 @@ import re
 import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from io import BytesIO
 from typing import Any, cast
 from urllib.parse import urljoin
@@ -257,145 +257,41 @@ def _scaled_icon(name: str, size: int) -> Image.Image:
 # -- emoji rendering --
 
 
-def _is_emoji(ch: str) -> bool:
-    cp = ord(ch)
-    if cp > 0xFFFF:
-        return True
-    return cp in (
-        0x00A9,
-        0x00AE,
+_NON_STANDALONE_EMOJI_CPS: frozenset[int] = frozenset({0x200D, 0x20E3, 0xFE0F})
+_BMP_EMOJI_SET: frozenset[int] = frozenset(
+    (
+        0xA9,
+        0xAE,
         0x200D,
         0x203C,
         0x2049,
         0x20E3,
         0x2122,
         0x2139,
-        0x2194,
-        0x2195,
-        0x2196,
-        0x2197,
-        0x2198,
-        0x2199,
-        0x21A9,
-        0x21AA,
-        0x231A,
-        0x231B,
         0x2328,
         0x23CF,
-        0x23E9,
-        0x23EA,
-        0x23EB,
-        0x23EC,
-        0x23ED,
-        0x23EE,
-        0x23EF,
-        0x23F0,
-        0x23F1,
-        0x23F2,
-        0x23F3,
-        0x23F8,
-        0x23F9,
-        0x23FA,
         0x24C2,
-        0x25AA,
-        0x25AB,
         0x25B6,
         0x25C0,
-        0x25FB,
-        0x25FC,
-        0x25FD,
-        0x25FE,
-        0x2600,
-        0x2601,
-        0x2602,
-        0x2603,
-        0x2604,
         0x260E,
         0x2611,
-        0x2614,
-        0x2615,
         0x2618,
         0x261D,
         0x2620,
-        0x2622,
-        0x2623,
         0x2626,
         0x262A,
-        0x262E,
-        0x262F,
-        0x2638,
-        0x2639,
-        0x263A,
         0x2640,
         0x2642,
-        0x2648,
-        0x2649,
-        0x264A,
-        0x264B,
-        0x264C,
-        0x264D,
-        0x264E,
-        0x264F,
-        0x2650,
-        0x2651,
-        0x2652,
-        0x2653,
-        0x265F,
-        0x2660,
         0x2663,
-        0x2665,
-        0x2666,
         0x2668,
         0x267B,
-        0x267E,
-        0x267F,
-        0x2692,
-        0x2693,
-        0x2694,
-        0x2695,
-        0x2696,
-        0x2697,
         0x2699,
-        0x269B,
-        0x269C,
-        0x26A0,
-        0x26A1,
         0x26A7,
-        0x26AA,
-        0x26AB,
-        0x26B0,
-        0x26B1,
-        0x26BD,
-        0x26BE,
-        0x26C4,
-        0x26C5,
         0x26C8,
-        0x26CE,
-        0x26CF,
         0x26D1,
-        0x26D3,
-        0x26D4,
-        0x26E9,
-        0x26EA,
-        0x26F0,
-        0x26F1,
-        0x26F2,
-        0x26F3,
-        0x26F4,
-        0x26F5,
-        0x26F7,
-        0x26F8,
-        0x26F9,
-        0x26FA,
         0x26FD,
         0x2702,
         0x2705,
-        0x2708,
-        0x2709,
-        0x270A,
-        0x270B,
-        0x270C,
-        0x270D,
         0x270F,
         0x2712,
         0x2714,
@@ -403,31 +299,14 @@ def _is_emoji(ch: str) -> bool:
         0x271D,
         0x2721,
         0x2728,
-        0x2733,
-        0x2734,
         0x2744,
         0x2747,
         0x274C,
         0x274E,
-        0x2753,
-        0x2754,
-        0x2755,
         0x2757,
-        0x2763,
-        0x2764,
-        0x2795,
-        0x2796,
-        0x2797,
         0x27A1,
         0x27B0,
         0x27BF,
-        0x2934,
-        0x2935,
-        0x2B05,
-        0x2B06,
-        0x2B07,
-        0x2B1B,
-        0x2B1C,
         0x2B50,
         0x2B55,
         0x3030,
@@ -436,6 +315,62 @@ def _is_emoji(ch: str) -> bool:
         0x3299,
         0xFE0F,
     )
+) | frozenset(
+    code
+    for start, end in (
+        (0x2194, 0x219A),
+        (0x21A9, 0x21AB),
+        (0x231A, 0x231C),
+        (0x23E9, 0x23F4),
+        (0x23F8, 0x23FB),
+        (0x25AA, 0x25AC),
+        (0x25FB, 0x25FF),
+        (0x2600, 0x2605),
+        (0x2614, 0x2616),
+        (0x2622, 0x2624),
+        (0x262E, 0x2630),
+        (0x2638, 0x263B),
+        (0x2648, 0x2654),
+        (0x265F, 0x2661),
+        (0x2665, 0x2667),
+        (0x267E, 0x2680),
+        (0x2692, 0x2698),
+        (0x269B, 0x269D),
+        (0x26A0, 0x26A2),
+        (0x26AA, 0x26AC),
+        (0x26B0, 0x26B2),
+        (0x26BD, 0x26BF),
+        (0x26C4, 0x26C6),
+        (0x26CE, 0x26D0),
+        (0x26D3, 0x26D5),
+        (0x26E9, 0x26EB),
+        (0x26F0, 0x26F6),
+        (0x26F7, 0x26FB),
+        (0x2708, 0x270E),
+        (0x2733, 0x2735),
+        (0x2753, 0x2756),
+        (0x2763, 0x2765),
+        (0x2795, 0x2798),
+        (0x2934, 0x2936),
+        (0x2B05, 0x2B08),
+        (0x2B1B, 0x2B1D),
+    )
+    for code in range(start, end)
+)
+_EMOJI_CLASS = "".join(re.escape(chr(code)) for code in sorted(_BMP_EMOJI_SET))
+_EMOJI_RE = re.compile(f"[\\U00010000-\\U0010FFFF{_EMOJI_CLASS}]")
+_cairosvg_mod: Any = None
+_cairosvg_checked = False
+_empty_emoji_1x1 = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
+
+
+def _is_emoji(ch: str) -> bool:
+    cp = ord(ch)
+    if cp < 0x00A9 or 0x4E00 <= cp <= 0x9FFF:
+        return False
+    if cp > 0xFFFF:
+        return True
+    return cp in _BMP_EMOJI_SET
 
 
 def _twemoji_svg(codepoint: str) -> bytes:
@@ -453,6 +388,8 @@ def _emoji_codepoints(texts: list[str]) -> list[str]:
     for text in texts:
         for ch in text:
             if not _is_emoji(ch):
+                continue
+            if ord(ch) in _NON_STANDALONE_EMOJI_CPS:
                 continue
             codepoint = f"{ord(ch):x}"
             if codepoint not in seen:
@@ -502,6 +439,8 @@ async def prefetch_emojis(texts: list[str]) -> None:
 
 
 def _emoji_image(codepoint: str, size: int) -> tuple[Image.Image, int]:
+    if int(codepoint, 16) in _NON_STANDALONE_EMOJI_CPS:
+        return _empty_emoji_1x1, 0
     key = f"{codepoint}_{size}"
     with _cache_lock:
         cached = _emoji_img_cache.get(key)
@@ -513,10 +452,19 @@ def _emoji_image(codepoint: str, size: int) -> tuple[Image.Image, int]:
         empty = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         _store_emoji_image(key, empty, 0)
         return empty, 0
-    try:
-        import cairosvg
+    global _cairosvg_mod, _cairosvg_checked
+    if not _cairosvg_checked:
+        with _cache_lock:
+            if not _cairosvg_checked:
+                with contextlib.suppress(ImportError):
+                    import cairosvg
 
-        png = cairosvg.svg2png(bytestring=svg_data, output_width=size, output_height=size)
+                    _cairosvg_mod = cairosvg
+                _cairosvg_checked = True
+    try:
+        if _cairosvg_mod is None:
+            raise ImportError
+        png = _cairosvg_mod.svg2png(bytestring=svg_data, output_width=size, output_height=size)
     except (ImportError, OSError):
         empty = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         _store_emoji_image(key, empty, 0)
@@ -525,7 +473,8 @@ def _emoji_image(codepoint: str, size: int) -> tuple[Image.Image, int]:
         empty = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         _store_emoji_image(key, empty, 0)
         return empty, 0
-    img = Image.open(BytesIO(png)).convert("RGBA")
+    with Image.open(BytesIO(png)) as raw:
+        img = raw.convert("RGBA")
     bbox = img.getbbox()
     content_w = bbox[2] - bbox[0] if bbox else size
     _store_emoji_image(key, img, content_w)
@@ -569,21 +518,12 @@ def _load_font(path: str, size: int) -> _Font:
     return font
 
 
-def _wrap_units(text: str) -> list[str]:
+_WRAP_UNIT_RE = re.compile(r"[A-Za-z0-9._'-]+|.", re.DOTALL)
+
+
+def _wrap_units(text: str) -> Iterator[str]:
     """换行单元:连续 ASCII 字母/数字(含 ._'- 等)组成单词避免词中断行,其余(CJK、emoji、空格)逐字符。"""
-    units: list[str] = []
-    word = ""
-    for ch in text:
-        if ch.isascii() and (ch.isalnum() or ch in "._'’-"):
-            word += ch
-        else:
-            if word:
-                units.append(word)
-                word = ""
-            units.append(ch)
-    if word:
-        units.append(word)
-    return units
+    return (match.group(0) for match in _WRAP_UNIT_RE.finditer(text))
 
 
 def _wrap_by_units(
@@ -614,20 +554,25 @@ def _wrap_by_units(
         return max_lines is not None and len(lines) >= max_lines
 
     for unit in _wrap_units(text):
-        candidate_w = candidate_width(unit)
+        unit_w = unit_width(unit) if unit_measure is not None else 0.0
+        candidate_w = current_w + unit_w if unit_measure is not None else measure(current + unit)
         if candidate_w <= max_width:
             current += unit
             current_w = candidate_w
             continue
         if take_line():
             return lines
-        unit_w = unit_width(unit)
+        if unit == " ":
+            continue
+        if unit_measure is None:
+            unit_w = unit_width(unit)
         if unit_w <= max_width:
             current = unit.lstrip(" ")
             current_w = unit_width(current)
             continue
         for ch in unit:  # 单元自身超宽(如无空格长串)时退回逐字符断行
-            candidate_w = current_w + unit_width(ch) if unit_measure is not None else measure(current + ch)
+            char_w = unit_width(ch)
+            candidate_w = current_w + char_w if unit_measure is not None else measure(current + ch)
             if candidate_w <= max_width:
                 current += ch
                 current_w = candidate_w
@@ -635,7 +580,7 @@ def _wrap_by_units(
                 if take_line():
                     return lines
                 current = ch
-                current_w = unit_width(ch)
+                current_w = char_w
     if current and (max_lines is None or len(lines) < max_lines):
         lines.append(current)
     return lines[:max_lines] if max_lines is not None else lines
@@ -644,7 +589,13 @@ def _wrap_by_units(
 def _wrap_text(text: str, font: _Font, max_width: float, max_lines: int | None = None) -> list[str]:
     if not text:
         return []
-    return _wrap_by_units(text, font.getlength, max_width, max_lines=max_lines)
+    return _wrap_by_units(
+        text,
+        font.getlength,
+        max_width,
+        max_lines=max_lines,
+        unit_measure=font.getlength,
+    )
 
 
 def _fmt_num(n: int) -> str:
@@ -798,8 +749,9 @@ def _draw_mixed(
     font: _Font,
     emoji_size: int,
     shadow: bool = True,
+    has_emoji: bool | None = None,
 ):
-    if not _has_emoji(text):
+    if not (_has_emoji(text) if has_emoji is None else has_emoji):
         if shadow and text:
             x, y = xy
             bb = font.getbbox(text)
@@ -819,37 +771,37 @@ def _draw_mixed(
     text_h = bb[3] - bb[1]
     emoji_y = y + text_top + (text_h - emoji_size) // 2
 
-    glyphs: list[tuple[float, str]] = []
+    glyphs: list[tuple[float, str, tuple[Any, ...]]] = []
     emojis: list[tuple[int, Image.Image]] = []
     cursor = x
+    bboxes = _cached_bboxes(font, [ch for ch in text if not _is_emoji(ch)])
     for ch in text:
         if _is_emoji(ch):
             emoji, content_w = _emoji_image(f"{ord(ch):x}", emoji_size)
             emojis.append((round(cursor), emoji))
             cursor += content_w + 1
         else:
-            glyphs.append((cursor, ch))
-            gbb = _cached_bbox(font, ch)
+            gbb = bboxes[ch]
+            glyphs.append((cursor, ch, gbb))
             cursor += (gbb[2] - gbb[0]) if gbb else 0
 
     if shadow and glyphs:
-        boxes = [(_cached_bbox(font, ch), gx) for gx, ch in glyphs]
         shadow_ink = (
-            min(gx + gbb[0] for gbb, gx in boxes),
-            min(y + gbb[1] for gbb, gx in boxes),
-            max(gx + gbb[2] for gbb, gx in boxes),
-            max(y + gbb[3] for gbb, gx in boxes),
+            min(gx + gbb[0] for gx, _, gbb in glyphs),
+            min(y + gbb[1] for gx, _, gbb in glyphs),
+            max(gx + gbb[2] for gx, _, gbb in glyphs),
+            max(y + gbb[3] for gx, _, gbb in glyphs),
         )
 
         def paint_glyphs(d: ImageDraw.ImageDraw, ox: int, oy: int) -> None:
-            for gx, ch in glyphs:
+            for gx, ch, _ in glyphs:
                 d.text((gx - ox, y - oy), ch, font=font, fill=_SHADOW_ALPHA)
 
         _text_shadow(canvas, shadow_ink, paint_glyphs)
 
     for ex, emoji in emojis:
         canvas.paste(emoji, (ex, round(emoji_y)), emoji)
-    for gx, ch in glyphs:
+    for gx, ch, _ in glyphs:
         draw.text((round(gx), y), ch, fill=fill, font=font)
 
 
@@ -869,20 +821,31 @@ def _font_key(font: _Font) -> Any:
         return "default", type(font).__name__
 
 
-def _cached_bbox(font: _Font, ch: str) -> tuple[Any, ...]:
-    key = (_font_key(font), ch)
+def _cached_bboxes(font: _Font, chars: list[str]) -> dict[str, tuple[Any, ...]]:
+    if not chars:
+        return {}
+    font_key = _font_key(font)
+    keys = {(font_key, ch) for ch in chars}
     with _cache_lock:
-        cached = _bbox_cache.get(key)
-        if cached is not None:
+        cached = {key[1]: _bbox_cache[key] for key in keys if key in _bbox_cache}
+        for key in keys:
+            if key in _bbox_cache:
+                _bbox_cache.move_to_end(key)
+    missing = {ch for ch in chars if ch not in cached}
+    for ch in missing:
+        cached[ch] = font.getbbox(ch)
+    with _cache_lock:
+        for ch in missing:
+            key = (font_key, ch)
+            _bbox_cache[key] = cached[ch]
             _bbox_cache.move_to_end(key)
-            return cached
-    bb = font.getbbox(ch)
-    with _cache_lock:
-        _bbox_cache[key] = bb
-        _bbox_cache.move_to_end(key)
         while len(_bbox_cache) > _BBOX_CACHE_LIMIT:
             _bbox_cache.popitem(last=False)
-    return bb
+    return cached
+
+
+def _cached_bbox(font: _Font, ch: str) -> tuple[Any, ...]:
+    return _cached_bboxes(font, [ch])[ch]
 
 
 def _cjk_width(font: _Font) -> float:
@@ -892,7 +855,8 @@ def _cjk_width(font: _Font) -> float:
         if cached is not None:
             _cjk_char_w.move_to_end(key)
             return cached
-    width = font.getbbox("测")[2] - font.getbbox("测")[0]
+    bb = font.getbbox("测")
+    width = bb[2] - bb[0]
     with _cache_lock:
         _cjk_char_w[key] = width
         _cjk_char_w.move_to_end(key)
@@ -902,19 +866,20 @@ def _cjk_width(font: _Font) -> float:
 
 
 def _has_emoji(text: str) -> bool:
-    return any(_is_emoji(ch) for ch in text)
+    return _EMOJI_RE.search(text) is not None
 
 
-def _mixed_width(text: str, font: _Font, emoji_size: int) -> float:
-    if not _has_emoji(text):
+def _mixed_width(text: str, font: _Font, emoji_size: int, *, has_emoji: bool | None = None) -> float:
+    if not (_has_emoji(text) if has_emoji is None else has_emoji):
         return font.getlength(text)
     w = 0.0
+    bboxes = _cached_bboxes(font, [ch for ch in text if not _is_emoji(ch)])
     for ch in text:
         if _is_emoji(ch):
             _, content_w = _emoji_image(f"{ord(ch):x}", emoji_size)
             w += content_w + 1
         else:
-            bb = _cached_bbox(font, ch)
+            bb = bboxes[ch]
             w += (bb[2] - bb[0]) if bb else 0
     return w
 
@@ -932,10 +897,10 @@ def _wrap_text_mixed(
         return _wrap_text(text, font, max_width, max_lines=max_lines)
     return _wrap_by_units(
         text,
-        lambda s: _mixed_width(s, font, emoji_size),
+        lambda s: _mixed_width(s, font, emoji_size, has_emoji=True),
         max_width,
         max_lines=max_lines,
-        unit_measure=lambda s: _mixed_width(s, font, emoji_size),
+        unit_measure=lambda s: _mixed_width(s, font, emoji_size, has_emoji=True),
     )
 
 
@@ -1115,17 +1080,18 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
     desc_lines: list[str] = []
     if desc:
         desc_lines = _wrap_text_mixed(desc, font_desc, desc_max_w, desemoji_h, max_lines=3)
-    desc_metrics: list[tuple[str, float, int]] = []
+    desc_metrics: list[tuple[str, float, int, bool]] = []
     for line in desc_lines:
-        line_w = _mixed_width(line, font_desc, desemoji_h)
+        line_has_emoji = _has_emoji(line)
+        line_w = _mixed_width(line, font_desc, desemoji_h, has_emoji=line_has_emoji)
         line_h = max(draw.textbbox((0, 0), line, font=font_desc)[3], desemoji_h) + 2
-        desc_metrics.append((line, line_w, line_h))
-    desc_h = sum(line_h for _, _, line_h in desc_metrics)
+        desc_metrics.append((line, line_w, line_h, line_has_emoji))
+    desc_h = sum(line_h for _, _, line_h, _ in desc_metrics)
 
     gap = _scale(h, 0.025)
     current_y = h - pad_bottom - desc_h
 
-    for line, line_w, line_h in desc_metrics:
+    for line, line_w, line_h, line_has_emoji in desc_metrics:
         _draw_mixed(
             draw,
             (w - pad_x - line_w, round(current_y)),
@@ -1133,18 +1099,30 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
             fill=(255, 255, 255, 102),
             font=font_desc,
             emoji_size=desemoji_h,
+            has_emoji=line_has_emoji,
         )
         current_y += line_h
 
     current_y -= gap
     title_metrics = [
-        (line, max(draw.textbbox((0, 0), line, font=font_title)[3], title_emoji_h) + 4) for line in title_lines
+        (
+            line,
+            max(draw.textbbox((0, 0), line, font=font_title)[3], title_emoji_h) + 4,
+            _has_emoji(line),
+        )
+        for line in title_lines
     ]
-    title_start_y = current_y - sum(line_h for _, line_h in title_metrics)
+    title_start_y = current_y - sum(line_h for _, line_h, _ in title_metrics)
     current_y = title_start_y
-    for line, line_h in title_metrics:
+    for line, line_h, line_has_emoji in title_metrics:
         _draw_mixed(
-            draw, (pad_x, round(current_y)), line, fill=(255, 255, 255), font=font_title, emoji_size=title_emoji_h
+            draw,
+            (pad_x, round(current_y)),
+            line,
+            fill=(255, 255, 255),
+            font=font_title,
+            emoji_size=title_emoji_h,
+            has_emoji=line_has_emoji,
         )
         current_y += line_h
 
@@ -1159,7 +1137,7 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
         cursor_x += icon.width + icon_gap
         val_h = bbox[3] - bbox[1]
         val_y = bar_y + (bar_h - val_h) // 2 - bbox[1]
-        _draw_mixed(draw, (cursor_x, val_y), val, (255, 255, 255), font_stat, emoji_size=0)
+        _draw_mixed(draw, (cursor_x, val_y), val, (255, 255, 255), font_stat, emoji_size=0, has_emoji=False)
         cursor_x += bbox[2] + stat_gap
 
     row1_y = bar_y - gap - avatar_size
@@ -1169,7 +1147,15 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
     name_bbox = draw.textbbox((0, 0), uploader or "Ag", font=font_name)
     name_h = name_bbox[3] - name_bbox[1]
     name_y = row1_y + (avatar_size - name_h) // 2 - name_bbox[1]
-    _draw_mixed(draw, (name_x, name_y), uploader, fill=(255, 255, 255), font=font_name, emoji_size=name_h)
+    _draw_mixed(
+        draw,
+        (name_x, name_y),
+        uploader,
+        fill=(255, 255, 255),
+        font=font_name,
+        emoji_size=name_h,
+        has_emoji=_has_emoji(uploader),
+    )
 
     return canvas if canvas.mode == "RGB" else canvas.convert("RGB")
 

@@ -175,6 +175,38 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(renderer_module._avatar_mask_cache), renderer_module._AVATAR_MASK_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._bar_mask_cache), renderer_module._BAR_MASK_CACHE_LIMIT)
 
+    async def test_emoji_regex_covers_legacy_bmp_set_and_skips_joiner_codepoints(self) -> None:
+        self.assertEqual(len(renderer_module._BMP_EMOJI_SET), 173)
+        self.assertTrue(renderer_module._has_emoji("😀"))
+        self.assertTrue(renderer_module._has_emoji("⚠️"))
+        self.assertFalse(renderer_module._has_emoji("中文 Mixed 2026"))
+        codepoints = renderer_module._emoji_codepoints(["⚠️👩‍💻"])
+        self.assertNotIn("fe0f", codepoints)
+        self.assertNotIn("200d", codepoints)
+        placeholder, width = renderer_module._emoji_image("fe0f", 32)
+        self.assertEqual(width, 0)
+        self.assertEqual(placeholder.size, (1, 1))
+
+    async def test_fast_wrap_text_matches_exact_legacy_measurement(self) -> None:
+        font = renderer_module._load_font(renderer_module.FONT_REGULAR, 30)
+        samples = [
+            "AVATAR To Wave fi AVATAR " * 30,
+            "中英混排 Mixed English 2026，包含 kerning 与标点。" * 20,
+            ("普通文本 abc def " + "很长的中文内容 " * 20) * 10,
+        ]
+        for text in samples:
+            for max_width in (80, 120, 200, 300, 520):
+                fast = renderer_module._wrap_text(text, font, max_width, max_lines=3)
+                exact = renderer_module._wrap_by_units(text, font.getlength, max_width, max_lines=3)
+                self.assertEqual(fast, exact)
+
+    async def test_cjk_width_measures_glyph_once(self) -> None:
+        font = renderer_module._load_font(renderer_module.FONT_REGULAR, 30)
+        renderer_module._cjk_char_w.clear()
+        with patch.object(font, "getbbox", wraps=font.getbbox) as bbox:
+            renderer_module._cjk_width(font)
+        self.assertEqual(bbox.call_count, 1)
+
     async def test_gradient_mask_matches_legacy_opaque_pixels(self) -> None:
         width, height = 320, 180
         base = Image.new("RGBA", (width, height))
