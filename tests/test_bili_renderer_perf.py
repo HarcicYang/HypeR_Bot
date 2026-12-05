@@ -1,7 +1,9 @@
 import asyncio
 import contextlib
+import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from io import BytesIO
@@ -21,6 +23,7 @@ except KeyError:
 
 from hyperot.v2 import Message, SceneType, Text  # noqa: E402
 from hyperot.v2.events import MessageReceivedEvent  # noqa: E402
+from hyperot_adapter_onebot.segments import OneBotJson  # noqa: E402
 
 from modules import WebsiteServices as website_module  # noqa: E402
 from modules import bili_renderer as renderer_module  # noqa: E402
@@ -67,12 +70,19 @@ def make_event(text: str) -> Mock:
     return event
 
 
+def make_json_event(payload: str) -> Mock:
+    event = make_event("")
+    event.message = Message(OneBotJson(payload=payload))
+    return event
+
+
 def clear_render_caches() -> None:
     renderer_module._emoji_img_cache.clear()
     renderer_module._bbox_cache.clear()
     renderer_module._cjk_char_w.clear()
     renderer_module._gradient_ramp_cache.clear()
     renderer_module._icon_cache.clear()
+    renderer_module._base_icons.clear()
     fonts = getattr(renderer_module._font_local, "fonts", None)
     if fonts is not None:
         fonts.clear()
@@ -82,6 +92,9 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
     @override
     def setUp(self) -> None:
         website_module._LAST_PARSED.clear()
+        website_module._EVENT_TEXT_CACHE.clear()
+        website_module._last_temp_cleanup = None
+        website_module._temp_cleanup_running = False
 
     async def test_visual_baseline_matches_reference(self) -> None:
         info, cover, avatar = make_render_inputs()
@@ -223,6 +236,83 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(website_module._claim_temp_cleanup(1000))
             self.assertFalse(website_module._claim_temp_cleanup(1100))
             self.assertTrue(website_module._claim_temp_cleanup(1301))
+
+    async def test_temp_cleanup_claim_never_waits_for_scan_io(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        class EmptyScandir:
+            def __enter__(self) -> "EmptyScandir":
+                return self
+
+            def __exit__(self, *_args: Any) -> None:
+                return None
+
+            def __iter__(self) -> Any:
+                return iter(())
+
+        def blocking_scandir(_path: str) -> EmptyScandir:
+            entered.set()
+            release.wait(1)
+            return EmptyScandir()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            os.makedirs(os.path.join(temp_dir, "temps"), exist_ok=True)
+            with (
+                contextlib.chdir(temp_dir),
+                patch.object(website_module.os, "scandir", side_effect=blocking_scandir),
+                patch.object(website_module, "_temp_cleanup_running", False),
+            ):
+                worker = threading.Thread(target=website_module._cleanup_stale_temps)
+                worker.start()
+                self.assertTrue(entered.wait(1))
+                started = time.perf_counter()
+                claimed = website_module._claim_temp_cleanup(10_000)
+                elapsed = time.perf_counter() - started
+                release.set()
+                worker.join(1)
+
+        self.assertFalse(claimed)
+        self.assertLess(elapsed, 0.005)
+
+    async def test_json_card_parsing_is_lazy_and_cached(self) -> None:
+        unrelated = make_json_event('{"app":"com.tencent.music","meta":{"title":"音乐"}}')
+        with patch.object(website_module.json, "loads", wraps=json.loads) as loads:
+            self.assertFalse(website_module.Module.filter(unrelated, [MessageReceivedEvent]))
+            self.assertFalse(website_module.Module.filter(unrelated, [MessageReceivedEvent]))
+        loads.assert_not_called()
+
+        website_module._EVENT_TEXT_CACHE.clear()
+        relevant = make_json_event(json.dumps({"meta": {"url": "https:\\/\\/b23.tv\\/abc"}}))
+        with patch.object(website_module.json, "loads", wraps=json.loads) as loads:
+            self.assertTrue(website_module.Module.filter(relevant, [MessageReceivedEvent]))
+            self.assertTrue(website_module.Module.filter(relevant, [MessageReceivedEvent]))
+        self.assertEqual(loads.call_count, 1)
+
+    async def test_pure_bilibili_message_skips_github_url_scanner(self) -> None:
+        api = Mock()
+        client = Mock()
+        client.api = api
+        event = make_event("BV1xx411c7mD")
+        module = website_module.Module(client, event)
+        url_pattern = Mock()
+        with (
+            patch.object(website_module, "_schedule_cleanup_stale_temps"),
+            patch.object(website_module, "get_bv", AsyncMock(return_value=None)),
+            patch.object(website_module, "_HTTP_URL_RE", url_pattern),
+        ):
+            await module.handle()
+        url_pattern.findall.assert_not_called()
+
+    async def test_svg_icons_are_lazily_rasterized_as_l_masks(self) -> None:
+        clear_render_caches()
+        original = renderer_module._svg_def_to_image
+        with patch.object(renderer_module, "_svg_def_to_image", wraps=original) as build:
+            icon = renderer_module._scaled_icon("views", 24)
+            second = renderer_module._scaled_icon("views", 24)
+        self.assertEqual(icon.mode, "L")
+        self.assertIs(icon, second)
+        self.assertEqual(build.call_count, 1)
 
     async def test_prefetch_emojis_uses_shared_session_and_disk_cache(self) -> None:
         calls: list[str] = []

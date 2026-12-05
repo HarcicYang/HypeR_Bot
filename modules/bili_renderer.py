@@ -42,6 +42,10 @@ _gradient_ramp_cache: OrderedDict[int, Image.Image] = OrderedDict()
 _icon_cache: OrderedDict[tuple[str, int], Image.Image] = OrderedDict()
 _GRADIENT_CACHE_LIMIT = 16
 _ICON_CACHE_LIMIT = 32
+_BASE_ICON_CACHE_LIMIT = 4
+_base_icons: dict[str, Image.Image] = {}
+_SVG_TOKEN_RE = re.compile(r"[MmZzLlHhVvCcSsQqTtAa]|[\d.eE+-]+")
+_SVG_NUM_RE = re.compile(r"^[\d.eE+-]+$")
 
 
 # -- SVG icon data from bili.html --
@@ -84,7 +88,7 @@ _SVG_FAVS = {
 
 
 def _parse_svg_d(d: str) -> list[list[tuple[str, list[float]]]]:
-    tokens = re.findall(r"[MmZzLlHhVvCcSsQqTtAa]|[\d.eE+-]+", d)
+    tokens = _SVG_TOKEN_RE.findall(d)
     subpaths: list[list[tuple[str, list[float]]]] = []
     current: list[tuple[str, list[float]]] = []
     i = 0
@@ -92,7 +96,7 @@ def _parse_svg_d(d: str) -> list[list[tuple[str, list[float]]]]:
         cmd = tokens[i]
         i += 1
         args: list[float] = []
-        while i < len(tokens) and re.match(r"^[\d.eE+-]+$", tokens[i]):
+        while i < len(tokens) and _SVG_NUM_RE.match(tokens[i]):
             args.append(float(tokens[i]))
             i += 1
         current.append((cmd, args))
@@ -188,7 +192,7 @@ def _svg_def_to_image(defn: dict[str, Any], size: int) -> Image.Image:
     scale = size / max(vbw, vbh)
     ox = (size - vbw * scale) / 2
     oy = (size - vbh * scale) / 2
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    img = Image.new("L", (size, size), 0)
     draw = ImageDraw.Draw(img)
     for pi, path_d in enumerate(defn["paths"]):
         polygons = _svg_path_to_polygons(path_d, scale, ox, oy)
@@ -196,29 +200,36 @@ def _svg_def_to_image(defn: dict[str, Any], size: int) -> Image.Image:
         if evenodd and len(polygons) >= 2:
             polygons.sort(key=_polygon_area, reverse=True)
             outer = polygons[0]
-            draw.polygon(outer, fill=(255, 255, 255, 255))
+            draw.polygon(outer, fill=255)
             for inner in polygons[1:]:
                 if len(inner) < 3:
                     continue
                 if _point_in_polygon(inner[0][0], inner[0][1], outer):
                     mask = Image.new("L", (size, size), 0)
                     ImageDraw.Draw(mask).polygon(inner, fill=255)
-                    img.putalpha(ImageChops.subtract(img.getchannel("A"), mask))
+                    img = ImageChops.subtract(img, mask)
                 else:
-                    draw.polygon(inner, fill=(255, 255, 255, 255))
+                    draw.polygon(inner, fill=255)
         else:
             for poly in polygons:
                 if len(poly) >= 3:
-                    draw.polygon(poly, fill=(255, 255, 255, 255))
+                    draw.polygon(poly, fill=255)
     return img
 
 
 _ICON_SIZE = 128
-_ICON_VIEWS = _svg_def_to_image(_SVG_VIEWS, _ICON_SIZE)
-_ICON_LIKES = _svg_def_to_image(_SVG_LIKES, _ICON_SIZE)
-_ICON_COINS = _svg_def_to_image(_SVG_COINS, _ICON_SIZE)
-_ICON_FAVS = _svg_def_to_image(_SVG_FAVS, _ICON_SIZE)
-_ICON_MAP = {"views": _ICON_VIEWS, "likes": _ICON_LIKES, "coins": _ICON_COINS, "favs": _ICON_FAVS}
+_SVG_DEFS = {"views": _SVG_VIEWS, "likes": _SVG_LIKES, "coins": _SVG_COINS, "favs": _SVG_FAVS}
+
+
+def _base_icon(name: str) -> Image.Image:
+    with _cache_lock:
+        cached = _base_icons.get(name)
+        if cached is None:
+            cached = _svg_def_to_image(_SVG_DEFS[name], _ICON_SIZE)
+            _base_icons[name] = cached
+            while len(_base_icons) > _BASE_ICON_CACHE_LIMIT:
+                _base_icons.pop(next(iter(_base_icons)))
+        return cached
 
 
 def _scaled_icon(name: str, size: int) -> Image.Image:
@@ -228,7 +239,7 @@ def _scaled_icon(name: str, size: int) -> Image.Image:
         if cached is not None:
             _icon_cache.move_to_end(key)
             return cached
-    icon = _ICON_MAP[name].resize((size, size), Image.Resampling.LANCZOS)
+    icon = _base_icon(name).resize((size, size), Image.Resampling.LANCZOS)
     with _cache_lock:
         _icon_cache[key] = icon
         _icon_cache.move_to_end(key)
@@ -1073,7 +1084,7 @@ def render(info: dict[str, Any], cover: Image.Image, avatar: Image.Image) -> byt
     cursor_x = pad_x + bar_pad_x
     for icon, val, bbox in stat_parts:
         icon_y = bar_y + (bar_h - icon.height) // 2
-        canvas.paste(icon, (round(cursor_x), icon_y), icon)
+        canvas.paste((255, 255, 255), (round(cursor_x), icon_y), icon)
         cursor_x += icon.width + icon_gap
         val_h = bbox[3] - bbox[1]
         val_y = bar_y + (bar_h - val_h) // 2 - bbox[1]

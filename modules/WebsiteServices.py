@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from typing import Any
 
 from hyperot.v2 import Image as ImageSegment
@@ -20,12 +21,17 @@ from modules.bili_renderer import aclose_session, fetch_resources, render, resol
 from modules.browserless import screenshot_url
 from modules.file_utils import file_url
 
+_BV_RE = re.compile(r"BV[a-zA-Z0-9]{10,12}")
+_B23_URL_RE = re.compile(r"https?://b23\.tv/[a-zA-Z0-9\-_]+")
+_HTTP_URL_RE = re.compile(r"(http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+\b)")
+_EVENT_TEXT_CACHE: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
+_EVENT_TEXT_CACHE_LOCK = threading.Lock()
+
 
 async def get_bv(text: str) -> list[str] | None:
-    bv_pattern = r"BV[a-zA-Z0-9]{10,12}"
-    bv_list = re.findall(bv_pattern, text)
+    bv_list = _BV_RE.findall(text)
     if "b23.tv" in text:
-        urls = list(dict.fromkeys(re.findall(r"https?://b23\.tv/[a-zA-Z0-9\-_]+", text)))
+        urls = list(dict.fromkeys(_B23_URL_RE.findall(text)))
         resolved = await asyncio.gather(*(resolve_b23_bv(url) for url in urls))
         bv_list.extend(bv for bv in resolved if bv is not None)
     return list(dict.fromkeys(bv_list)) or None
@@ -39,56 +45,102 @@ _LAST_PARSED: dict[tuple[int, str], float] = {}
 # 磁盘临时文件（bili_*.jpg / web_*.png 等）只保留 12 小时。
 _TEMP_MAX_AGE_SECONDS = 12 * 3600
 _TEMP_CLEANUP_INTERVAL_SECONDS = 300
-_temp_cleanup_lock = threading.Lock()
+_temp_cleanup_state_lock = threading.Lock()
+_temp_cleanup_running = False
 _last_temp_cleanup: float | None = None
+_bg_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _track_bg_task(task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return task
 
 
 def _cleanup_stale_temps() -> None:
     """删除 ./temps 下超过 12 小时的 bili_* 和 web_* 临时文件。"""
-    if not _temp_cleanup_lock.acquire(blocking=False):
-        return
+    global _temp_cleanup_running
+    with _temp_cleanup_state_lock:
+        if _temp_cleanup_running:
+            return
+        _temp_cleanup_running = True
     try:
         cutoff = time.time() - _TEMP_MAX_AGE_SECONDS
         temps_dir = "./temps"
         if not os.path.isdir(temps_dir):
             return
-        for name in os.listdir(temps_dir):
-            path = os.path.join(temps_dir, name)
-            if not (name.startswith(("bili_", "web_")) and (name.endswith(".jpg") or name.endswith(".png"))):
-                continue
-            try:
-                if os.path.getmtime(path) < cutoff:
-                    os.remove(path)
-            except OSError:
-                continue
+        with os.scandir(temps_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not (name.startswith(("bili_", "web_")) and name.endswith((".jpg", ".png", ".tmp"))):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        os.remove(entry.path)
+                except OSError:
+                    continue
     finally:
-        _temp_cleanup_lock.release()
+        with _temp_cleanup_state_lock:
+            _temp_cleanup_running = False
 
 
 def _claim_temp_cleanup(now: float | None = None) -> bool:
     global _last_temp_cleanup
     now = time.monotonic() if now is None else now
-    with _temp_cleanup_lock:
+    with _temp_cleanup_state_lock:
+        if _temp_cleanup_running:
+            return False
         if _last_temp_cleanup is not None and now - _last_temp_cleanup < _TEMP_CLEANUP_INTERVAL_SECONDS:
             return False
         _last_temp_cleanup = now
         return True
 
 
+def _schedule_cleanup_stale_temps() -> None:
+    if not _claim_temp_cleanup():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _track_bg_task(loop.create_task(asyncio.to_thread(_cleanup_stale_temps)))
+
+
 async def _maybe_cleanup_stale_temps() -> None:
-    if _claim_temp_cleanup():
-        await asyncio.to_thread(_cleanup_stale_temps)
+    _schedule_cleanup_stale_temps()
 
 
-def _event_message_text(event: Any) -> str:
+def _compute_event_message_text(event: Any) -> str:
     message = getattr(event, "message", "")
     parts = [str(message)]
     try:
-        if len(message) and isinstance(message[0], OneBotJson):
-            parts.append(str(json.loads(message[0].payload)))
+        for segment in message:
+            if not isinstance(segment, OneBotJson):
+                continue
+            payload = segment.payload
+            if isinstance(payload, str) and any(marker in payload for marker in ("BV", "b23.tv", "github.com")):
+                parts.append(str(json.loads(payload)))
+            break
     except (AttributeError, IndexError, TypeError, json.JSONDecodeError):
         pass
     return "\n".join(parts)
+
+
+def _event_message_text(event: Any) -> str:
+    try:
+        with _EVENT_TEXT_CACHE_LOCK:
+            cached = _EVENT_TEXT_CACHE.get(event)
+        if cached is not None:
+            return cached
+    except TypeError:
+        return _compute_event_message_text(event)
+    text = _compute_event_message_text(event)
+    try:
+        with _EVENT_TEXT_CACHE_LOCK:
+            _EVENT_TEXT_CACHE[event] = text
+    except TypeError:
+        pass
+    return text
 
 
 def _is_relevant_message_text(text: str) -> bool:
@@ -254,7 +306,7 @@ def unload() -> None:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    loop.create_task(aclose_session())
+    _track_bg_task(loop.create_task(aclose_session()))
 
 
 @ModuleClass.ModuleRegister.register(MessageReceivedEvent)
@@ -281,7 +333,7 @@ class Module(ModuleClass.Module[MessageReceivedEvent]):
         search_text = _event_message_text(self.event)
         if not _is_relevant_message_text(search_text):
             return
-        await _maybe_cleanup_stale_temps()
+        _schedule_cleanup_stale_temps()
         session = int(self.event.scene_id) if self.event.scene_type == SceneType.GROUP else int(self.event.user_id or 0)
         bv_id = await get_bv(text=search_text)
 
@@ -319,9 +371,8 @@ class Module(ModuleClass.Module[MessageReceivedEvent]):
                 except Exception as e:
                     ModuleClass.logger.error(f"发送B站视频 {bv} 失败: {e}")
 
-        pa = r"(http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+\b)"
         try:
-            urls = re.findall(pa, search_text)
+            urls = _HTTP_URL_RE.findall(search_text) if "github.com/" in search_text else []
             for i in urls:
                 if "github.com/" in i:
                     ghv = GitHubView()
