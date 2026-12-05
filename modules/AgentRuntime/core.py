@@ -1082,7 +1082,8 @@ class AgentCore:
             result = await self.bot_api.raw("get_forward_msg", {"id": forward_id})
         except Exception as e:
             return f"解析转发失败: {repr(e)}"
-        nodes: Any = result.data if hasattr(result, "data") else result
+        data: Any = result.data if hasattr(result, "data") else result
+        nodes: Any = data.get("message", []) if isinstance(data, dict) else data
         lines: list[str] = []
         for node in nodes or []:
             if not isinstance(node, dict):
