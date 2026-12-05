@@ -1,0 +1,107 @@
+{
+  "created_at": "2026-12-05T13:47:12+0800",
+  "scenarios": [
+    {
+      "name": "cold_1080p_emoji",
+      "count": 3,
+      "p50_seconds": 0.169818,
+      "p95_seconds": 0.969013,
+      "mean_seconds": 0.434228,
+      "peak_kib": 3346,
+      "output_bytes": 292777,
+      "mean_diff": 0.189845
+    },
+    {
+      "name": "warm_1080p_emoji_single",
+      "count": 1,
+      "p50_seconds": 0.151528,
+      "p95_seconds": 0.151528,
+      "mean_seconds": 0.151528,
+      "peak_kib": 612,
+      "output_bytes": 292777,
+      "mean_diff": 0.189845
+    },
+    {
+      "name": "warm_1080p_emoji_10x",
+      "count": 10,
+      "p50_seconds": 0.151241,
+      "p95_seconds": 0.153157,
+      "mean_seconds": 0.150478,
+      "total_seconds": 1.50478
+    },
+    {
+      "name": "warm_1080p_plain",
+      "count": 5,
+      "p50_seconds": 0.198712,
+      "p95_seconds": 0.232613,
+      "mean_seconds": 0.208482,
+      "peak_kib": 574,
+      "output_bytes": 274542,
+      "mean_diff": 12.291009
+    },
+    {
+      "name": "warm_4k_downscale",
+      "count": 3,
+      "p50_seconds": 0.261575,
+      "p95_seconds": 0.262295,
+      "mean_seconds": 0.26007,
+      "peak_kib": 611,
+      "output_bytes": 292408,
+      "mean_diff": 0.401745
+    },
+    {
+      "name": "concurrent_4_threads",
+      "count": 4,
+      "total_seconds": 0.554543,
+      "mean_seconds": 0.138636,
+      "output_bytes": [
+        292777,
+        292777,
+        292777,
+        292777
+      ]
+    }
+  ],
+  "stage_breakdown": {
+    "render_total_seconds": 0.164742,
+    "output_bytes": 292777,
+    "stages": [
+      {
+        "stage": "gradient",
+        "calls": 1,
+        "seconds": 0.0022
+      },
+      {
+        "stage": "avatar",
+        "calls": 1,
+        "seconds": 0.001259
+      },
+      {
+        "stage": "font_load",
+        "calls": 4,
+        "seconds": 0.003604
+      },
+      {
+        "stage": "text_wrap",
+        "calls": 2,
+        "seconds": 0.042809
+      },
+      {
+        "stage": "draw_mixed",
+        "calls": 10,
+        "seconds": 0.071134
+      },
+      {
+        "stage": "unattributed_and_jpeg",
+        "calls": 1,
+        "seconds": 0.043736
+      }
+    ]
+  },
+  "micro_text": {
+    "has_emoji_p50_ms": 2.681761,
+    "has_emoji_p95_ms": 3.199581,
+    "wrap_mixed_p50_ms": 14.858709,
+    "wrap_mixed_p95_ms": 17.48284
+  }
+}
