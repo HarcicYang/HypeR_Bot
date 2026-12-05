@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections import OrderedDict
 from typing import Any
 
 from hyperot.v2 import Image as ImageSegment
@@ -17,7 +18,16 @@ from PIL import Image
 from typing_extensions import override
 
 import ModuleClass
-from modules.bili_renderer import aclose_session, fetch_resources, render, render_to_file, resolve_b23_bv, video_info
+from modules.bili_renderer import (
+    aclose_session,
+    fetch_resources,
+    render,
+    render_to_file,
+    resolve_b23_bv,
+    run_in_render_executor,
+    shutdown_renderer,
+    video_info,
+)
 from modules.browserless import screenshot_url
 from modules.file_utils import file_url
 
@@ -41,6 +51,17 @@ async def get_bv(text: str) -> list[str] | None:
 _RATE_LIMIT_SECONDS = 300
 _MAX_RECORDS = 2048
 _LAST_PARSED: dict[tuple[int, str], float] = {}
+_BILI_CARD_CACHE_TTL = 180.0
+_BILI_CARD_CACHE_LIMIT = 64
+_BILI_CARD_CACHE: OrderedDict[str, tuple[float, str, str]] = OrderedDict()
+_INFLIGHT_BILI: dict[str, asyncio.Task[tuple[str, dict[str, Any], str] | None]] = {}
+_INFLIGHT_SESSIONS: set[tuple[int | None, str]] = set()
+_BILI_FETCH_CONCURRENCY = 6
+_BILI_RENDER_CONCURRENCY = min(4, max(2, os.cpu_count() or 2))
+_bili_fetch_semaphore: asyncio.Semaphore | None = None
+_bili_render_semaphore: asyncio.Semaphore | None = None
+_bili_semaphore_loop: asyncio.AbstractEventLoop | None = None
+_BILI_STATE_LOCK = threading.Lock()
 
 # 磁盘临时文件（bili_*.jpg / web_*.png 等）只保留 12 小时。
 _TEMP_MAX_AGE_SECONDS = 12 * 3600
@@ -167,12 +188,99 @@ def _bili_image_path(bv: str) -> str:
 
 
 _DEFAULT_RENDER = render
+_DEFAULT_FETCH_RESOURCES = fetch_resources
 
 
 def _render_bili_to_file(data: dict[str, Any], cover: Image.Image, avatar: Image.Image, bv: str) -> str:
     if render is _DEFAULT_RENDER:
         return render_to_file(data, cover, avatar, _bili_image_path(bv))
     return _write_bili_image(render(data, cover, avatar), bv)
+
+
+def _get_bili_semaphores() -> tuple[asyncio.Semaphore, asyncio.Semaphore]:
+    global _bili_fetch_semaphore, _bili_render_semaphore, _bili_semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _bili_semaphore_loop is not loop or _bili_fetch_semaphore is None or _bili_render_semaphore is None:
+        _bili_fetch_semaphore = asyncio.Semaphore(_BILI_FETCH_CONCURRENCY)
+        _bili_render_semaphore = asyncio.Semaphore(_BILI_RENDER_CONCURRENCY)
+        _bili_semaphore_loop = loop
+    return _bili_fetch_semaphore, _bili_render_semaphore
+
+
+def _bili_card_cached(bv: str) -> tuple[str, str] | None:
+    now = time.monotonic()
+    with _BILI_STATE_LOCK:
+        cached = _BILI_CARD_CACHE.get(bv)
+        if cached is None:
+            return None
+        expires_at, path, title = cached
+        if now < expires_at and os.path.isfile(path):
+            _BILI_CARD_CACHE.move_to_end(bv)
+            return path, title
+        _BILI_CARD_CACHE.pop(bv, None)
+        return None
+
+
+def _cache_bili_card(bv: str, path: str, title: str) -> None:
+    with _BILI_STATE_LOCK:
+        _BILI_CARD_CACHE[bv] = (time.monotonic() + _BILI_CARD_CACHE_TTL, path, title)
+        _BILI_CARD_CACHE.move_to_end(bv)
+        while len(_BILI_CARD_CACHE) > _BILI_CARD_CACHE_LIMIT:
+            _BILI_CARD_CACHE.popitem(last=False)
+
+
+async def _build_bili_card(bv: str) -> tuple[str, dict[str, Any], str] | None:
+    fetch_semaphore, render_semaphore = _get_bili_semaphores()
+    cover: Image.Image | None = None
+    avatar: Image.Image | None = None
+    owns_resources = fetch_resources is _DEFAULT_FETCH_RESOURCES
+    try:
+        async with fetch_semaphore:
+            data, ok = await video_info(bv=bv)
+            if not ok:
+                ModuleClass.logger.warning(f"解析B站视频 {bv} 失败,跳过: {data.get('title', '')}")
+                return None
+            cover, avatar = await fetch_resources(data)
+        async with render_semaphore:
+            path = await run_in_render_executor(_render_bili_to_file, data, cover, avatar, bv)
+        path = os.path.abspath(path)
+        title = str(data.get("title", ""))
+        _cache_bili_card(bv, path, title)
+        return bv, data, path
+    except Exception as e:
+        import traceback as _tb
+
+        ModuleClass.logger.error(f"渲染B站视频 {bv} 失败: {e}\n{_tb.format_exc()}")
+        return None
+    finally:
+        if owns_resources:
+            for resource in (cover, avatar):
+                if resource is not None:
+                    with contextlib.suppress(Exception):
+                        resource.close()
+
+
+def _finish_bili_inflight(
+    bv: str,
+    task: asyncio.Task[tuple[str, dict[str, Any], str] | None],
+) -> None:
+    if _INFLIGHT_BILI.get(bv) is task:
+        _INFLIGHT_BILI.pop(bv, None)
+    if not task.cancelled():
+        task.exception()
+
+
+async def _prepare_bili_card(bv: str) -> tuple[str, dict[str, Any], str] | None:
+    cached = _bili_card_cached(bv)
+    if cached is not None:
+        path, title = cached
+        return bv, {"title": title}, path
+    task = _INFLIGHT_BILI.get(bv)
+    if task is None:
+        task = asyncio.create_task(_build_bili_card(bv))
+        _INFLIGHT_BILI[bv] = task
+        task.add_done_callback(lambda done: _finish_bili_inflight(bv, done))
+    return await asyncio.shield(task)
 
 
 def _rate_limited(session: int | None, project: str) -> bool:
@@ -311,12 +419,32 @@ class GitHubView:
         return Image.open(await self._get(url))
 
 
+def _clear_bili_runtime_state() -> None:
+    global _bili_fetch_semaphore, _bili_render_semaphore, _bili_semaphore_loop
+    for task in _INFLIGHT_BILI.values():
+        task.cancel()
+    _INFLIGHT_BILI.clear()
+    _INFLIGHT_SESSIONS.clear()
+    with _BILI_STATE_LOCK:
+        _BILI_CARD_CACHE.clear()
+    _bili_fetch_semaphore = None
+    _bili_render_semaphore = None
+    _bili_semaphore_loop = None
+
+
+async def _shutdown_bili_runtime() -> None:
+    await aclose_session()
+    shutdown_renderer()
+
+
 def unload() -> None:
+    _clear_bili_runtime_state()
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
+        shutdown_renderer()
         return
-    _track_bg_task(loop.create_task(aclose_session()))
+    _track_bg_task(loop.create_task(_shutdown_bili_runtime()))
 
 
 @ModuleClass.ModuleRegister.register(MessageReceivedEvent)
@@ -348,38 +476,39 @@ class Module(ModuleClass.Module[MessageReceivedEvent]):
         bv_id = await get_bv(text=search_text)
 
         if bv_id:
-            bili_semaphore = asyncio.Semaphore(3)
+            owned_session_keys: set[tuple[int | None, str]] = set()
 
             async def prepare_bili(bv: str) -> tuple[str, dict[str, Any], str] | None:
-                if _rate_limited(session, f"bili:{bv}"):
+                project = f"bili:{bv}"
+                session_key = (session, project)
+                if session_key in _INFLIGHT_SESSIONS or _rate_limited(session, project):
                     return None
-                async with bili_semaphore:
+                _INFLIGHT_SESSIONS.add(session_key)
+                owned_session_keys.add(session_key)
+                return await _prepare_bili_card(bv)
+
+            unique_bvs = list(dict.fromkeys(bv_id))
+            prepare_tasks = [asyncio.create_task(prepare_bili(bv)) for bv in unique_bvs]
+            try:
+                for completed in asyncio.as_completed(prepare_tasks):
+                    item = await completed
+                    if item is None:
+                        continue
+                    bv, data, path = item
                     try:
-                        data, ok = await video_info(bv=bv)
-                        if not ok:
-                            ModuleClass.logger.warning(f"解析B站视频 {bv} 失败,跳过: {data.get('title', '')}")
-                            return None
-                        cover, avatar = await fetch_resources(data)
-                        path = await asyncio.to_thread(_render_bili_to_file, data, cover, avatar, bv)
-                        return bv, data, path
+                        await self.api.scene(self.event.scene_type, self.event.scene_id).send(
+                            Message(ImageSegment(source=file_url(path), alt=data.get("title", "")))
+                        )
+                        _mark_parsed(session, f"bili:{bv}")
                     except Exception as e:
-                        import traceback as _tb
-
-                        ModuleClass.logger.error(f"渲染B站视频 {bv} 失败: {e}\n{_tb.format_exc()}")
-                        return None
-
-            prepared = await asyncio.gather(*(prepare_bili(bv) for bv in dict.fromkeys(bv_id)))
-            for item in prepared:
-                if item is None:
-                    continue
-                bv, data, path = item
-                try:
-                    await self.api.scene(self.event.scene_type, self.event.scene_id).send(
-                        Message(ImageSegment(source=file_url(path), alt=data.get("title", "")))
-                    )
-                    _mark_parsed(session, f"bili:{bv}")
-                except Exception as e:
-                    ModuleClass.logger.error(f"发送B站视频 {bv} 失败: {e}")
+                        ModuleClass.logger.error(f"发送B站视频 {bv} 失败: {e}")
+            finally:
+                for session_key in owned_session_keys:
+                    _INFLIGHT_SESSIONS.discard(session_key)
+                for task in prepare_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*prepare_tasks, return_exceptions=True)
 
         try:
             urls = _HTTP_URL_RE.findall(search_text) if "github.com/" in search_text else []

@@ -4,12 +4,14 @@ import os
 import platform
 import re
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from typing import Any, cast
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
@@ -29,7 +31,9 @@ else:
 _TWEMOJI_DIR = os.path.join(os.path.dirname(__file__), "..", "assets", "twemoji")
 _TWEMOJI_CDN = "https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/svg"
 _http_session: aiohttp.ClientSession | None = None
+_http_session_loop: asyncio.AbstractEventLoop | None = None
 _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=15, connect=5)
+_TWEMOJI_TIMEOUT = aiohttp.ClientTimeout(total=2.5, connect=1.5)
 _BV_RE = re.compile(r"BV[a-zA-Z0-9]{10,12}")
 _EMOJI_CACHE_LIMIT = 256
 _BBOX_CACHE_LIMIT = 4096
@@ -50,6 +54,19 @@ _base_icons: dict[str, Image.Image] = {}
 _gradient_mask_cache: OrderedDict[tuple[int, int], tuple[int, Image.Image | None]] = OrderedDict()
 _avatar_mask_cache: OrderedDict[int, Image.Image] = OrderedDict()
 _bar_mask_cache: OrderedDict[tuple[int, int], Image.Image] = OrderedDict()
+_emoji_missing_until: OrderedDict[str, float] = OrderedDict()
+_emoji_inflight: dict[str, asyncio.Task[None]] = {}
+_emoji_disk_present: set[str] = set()
+_EMOJI_MISSING_CACHE_LIMIT = 512
+_B23_CACHE_LIMIT = 512
+_B23_SUCCESS_TTL = 3600.0
+_B23_FAILURE_TTL = 60.0
+_b23_cache: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+_AVATAR_BYTES_CACHE_LIMIT = 128
+_AVATAR_BYTES_TTL = 1800.0
+_avatar_bytes_cache: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
+_render_executor: ThreadPoolExecutor | None = None
+_render_executor_lock = threading.Lock()
 _SVG_TOKEN_RE = re.compile(r"[MmZzLlHhVvCcSsQqTtAa]|[\d.eE+-]+")
 _SVG_NUM_RE = re.compile(r"^[\d.eE+-]+$")
 
@@ -411,31 +428,64 @@ def _write_cached_emoji(path: str, data: bytes) -> None:
 
 
 async def prefetch_emojis(texts: list[str]) -> None:
-    missing = [
-        codepoint
-        for codepoint in _emoji_codepoints(texts)
-        if not os.path.isfile(os.path.join(_TWEMOJI_DIR, f"{codepoint}.svg"))
-    ]
+    now = time.monotonic()
+    missing: list[tuple[str, str]] = []
+    for codepoint in _emoji_codepoints(texts):
+        path = os.path.join(_TWEMOJI_DIR, f"{codepoint}.svg")
+        if path in _emoji_disk_present:
+            continue
+        if os.path.isfile(path):
+            _emoji_disk_present.add(path)
+            continue
+        with _cache_lock:
+            missing_until = _emoji_missing_until.get(path)
+        if missing_until is not None and now < missing_until:
+            continue
+        missing.append((codepoint, path))
     if not missing:
         return
     session = await _get_session()
     semaphore = asyncio.Semaphore(6)
 
-    async def download(codepoint: str) -> None:
+    async def download(codepoint: str, path: str) -> None:
         async with semaphore:
             try:
-                async with session.get(f"{_TWEMOJI_CDN}/{codepoint}.svg") as response:
+                async with session.get(
+                    f"{_TWEMOJI_CDN}/{codepoint}.svg",
+                    timeout=_TWEMOJI_TIMEOUT,
+                ) as response:
                     if response.status != 200:
+                        ttl = 3600.0 if response.status in (404, 410) else 120.0
+                        _remember_missing_emoji(path, time.monotonic() + ttl)
                         return
                     data = await response.read()
             except (TimeoutError, aiohttp.ClientError, OSError):
+                _remember_missing_emoji(path, time.monotonic() + 120.0)
                 return
             if data:
-                path = os.path.join(_TWEMOJI_DIR, f"{codepoint}.svg")
                 with contextlib.suppress(OSError):
                     await asyncio.to_thread(_write_cached_emoji, path, data)
+                    _emoji_disk_present.add(path)
+                    with _cache_lock:
+                        _emoji_missing_until.pop(path, None)
 
-    await asyncio.gather(*(download(codepoint) for codepoint in missing))
+    async def shared_download(codepoint: str, path: str) -> None:
+        task = _emoji_inflight.get(path)
+        if task is None:
+            task = asyncio.create_task(download(codepoint, path))
+            _emoji_inflight[path] = task
+            task.add_done_callback(lambda _done: _emoji_inflight.pop(path, None))
+        await asyncio.shield(task)
+
+    await asyncio.gather(*(shared_download(codepoint, path) for codepoint, path in missing))
+
+
+def _remember_missing_emoji(path: str, until: float) -> None:
+    with _cache_lock:
+        _emoji_missing_until[path] = until
+        _emoji_missing_until.move_to_end(path)
+        while len(_emoji_missing_until) > _EMOJI_MISSING_CACHE_LIMIT:
+            _emoji_missing_until.popitem(last=False)
 
 
 def _emoji_image(codepoint: str, size: int) -> tuple[Image.Image, int]:
@@ -913,61 +963,195 @@ class BVideoException(Exception):
 
 
 async def _get_session() -> aiohttp.ClientSession:
-    global _http_session
+    global _http_session, _http_session_loop
+    loop = asyncio.get_running_loop()
+    if _http_session is not None and (
+        _http_session.closed or (_http_session_loop is not None and _http_session_loop is not loop)
+    ):
+        old_session = _http_session
+        _http_session = None
+        _http_session_loop = None
+        if not old_session.closed:
+            await old_session.close()
     if _http_session is None or _http_session.closed:
         _http_session = aiohttp.ClientSession(
             timeout=_HTTP_TIMEOUT,
-            connector=aiohttp.TCPConnector(limit=16),
+            connector=aiohttp.TCPConnector(limit=16, limit_per_host=8, ttl_dns_cache=300),
         )
+        _http_session_loop = loop
     return _http_session
 
 
 async def aclose_session() -> None:
-    global _http_session
+    global _http_session, _http_session_loop
     session = _http_session
     _http_session = None
+    _http_session_loop = None
     if session is not None and not session.closed:
         await session.close()
 
 
+def _get_render_executor() -> ThreadPoolExecutor:
+    global _render_executor
+    with _render_executor_lock:
+        if _render_executor is None:
+            _render_executor = ThreadPoolExecutor(
+                max_workers=min(4, max(2, os.cpu_count() or 2)),
+                thread_name_prefix="bili-render",
+            )
+        return _render_executor
+
+
+async def run_in_render_executor(fn: Callable[..., Any], *args: Any) -> Any:
+    return await asyncio.get_running_loop().run_in_executor(_get_render_executor(), fn, *args)
+
+
+def shutdown_renderer() -> None:
+    global _render_executor
+    for task in _emoji_inflight.values():
+        task.cancel()
+    _emoji_inflight.clear()
+    _emoji_disk_present.clear()
+    with _cache_lock:
+        _b23_cache.clear()
+        _avatar_bytes_cache.clear()
+        _emoji_missing_until.clear()
+    with _render_executor_lock:
+        executor = _render_executor
+        _render_executor = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=False)
+
+
+def _normalize_bili_media_url(url: str) -> str:
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower()
+    if parsed.scheme == "http" and (hostname == "hdslb.com" or hostname.endswith(".hdslb.com")):
+        return parsed._replace(scheme="https").geturl()
+    return url
+
+
+def _b23_cache_get(url: str) -> tuple[bool, str | None]:
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _b23_cache.get(url)
+        if cached is None:
+            return False, None
+        expires_at, value = cached
+        if now < expires_at:
+            _b23_cache.move_to_end(url)
+            return True, value
+        _b23_cache.pop(url, None)
+        return False, None
+
+
+def _b23_cache_put(url: str, value: str | None) -> None:
+    ttl = _B23_SUCCESS_TTL if value is not None else _B23_FAILURE_TTL
+    with _cache_lock:
+        _b23_cache[url] = (time.monotonic() + ttl, value)
+        _b23_cache.move_to_end(url)
+        while len(_b23_cache) > _B23_CACHE_LIMIT:
+            _b23_cache.popitem(last=False)
+
+
 async def resolve_b23_bv(url: str) -> str | None:
+    cached, cached_value = _b23_cache_get(url)
+    if cached:
+        return cached_value
     session = await _get_session()
     current = url
     headers = {"User-Agent": "Mozilla/5.0 (compatible; HypeRBot/1.0)"}
+    result: str | None = None
     try:
         for _ in range(4):
-            async with session.get(current, headers=headers, allow_redirects=False) as response:
+            async with session.head(current, headers=headers, allow_redirects=False) as response:
                 location = response.headers.get("Location")
                 if 300 <= response.status < 400 and location:
                     current = urljoin(current, location)
                     match = _BV_RE.search(current)
                     if match is not None:
-                        return match.group()
+                        result = match.group()
+                        break
                     continue
+            if response.status not in (200, 403, 405, 501):
+                break
+            async with session.get(current, headers=headers, allow_redirects=False) as response:
                 if response.status != 200:
-                    return None
-                text = await response.text()
+                    break
+                data = await response.content.read(65536)
+                text = data.decode("utf-8", errors="ignore")
                 match = _BV_RE.search(text)
-                return match.group() if match is not None else None
+                result = match.group() if match is not None else None
+                break
     except (TimeoutError, aiohttp.ClientError, OSError):
-        return None
-    return None
+        result = None
+    _b23_cache_put(url, result)
+    return result
 
 
-async def fetch_bytes(url: str) -> bytes:
+async def fetch_bytes(url: str, *, max_bytes: int = 20 * 1024 * 1024) -> bytes:
     session = await _get_session()
     async with session.get(url) as response:
-        return await response.content.read()
+        response.raise_for_status()
+        declared = response.headers.get("Content-Length")
+        if declared is not None:
+            try:
+                declared_size = int(declared)
+            except ValueError:
+                declared_size = 0
+            if declared_size > max_bytes:
+                raise ValueError(f"响应超过上限 {max_bytes} 字节")
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.content.iter_chunked(65536):
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"响应超过上限 {max_bytes} 字节")
+            chunks.append(chunk)
+        return b"".join(chunks)
 
 
 async def fetch_json(url: str) -> dict[str, Any]:
     session = await _get_session()
     async with session.get(url, headers={"User-Agent": ""}) as response:
+        response.raise_for_status()
         return await response.json()
 
 
+def _decode_image(raw: bytes) -> Image.Image:
+    with Image.open(BytesIO(raw)) as image:
+        image.load()
+        return image.copy()
+
+
 async def open_from_url(url: str) -> Image.Image:
-    return Image.open(BytesIO(await fetch_bytes(url)))
+    raw = await fetch_bytes(_normalize_bili_media_url(url))
+    return await asyncio.to_thread(_decode_image, raw)
+
+
+async def _avatar_bytes(url: str) -> bytes:
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _avatar_bytes_cache.get(url)
+        if cached is not None:
+            expires_at, raw = cached
+            if now < expires_at:
+                _avatar_bytes_cache.move_to_end(url)
+                return raw
+            _avatar_bytes_cache.pop(url, None)
+    raw = await fetch_bytes(url)
+    with _cache_lock:
+        _avatar_bytes_cache[url] = (time.monotonic() + _AVATAR_BYTES_TTL, raw)
+        _avatar_bytes_cache.move_to_end(url)
+        while len(_avatar_bytes_cache) > _AVATAR_BYTES_CACHE_LIMIT:
+            _avatar_bytes_cache.popitem(last=False)
+    return raw
+
+
+async def _open_avatar_from_url(url: str) -> Image.Image:
+    normalized = _normalize_bili_media_url(url)
+    raw = await _avatar_bytes(normalized)
+    return await asyncio.to_thread(_decode_image, raw)
 
 
 async def video_info(bv: str) -> tuple[dict[str, Any], bool]:
@@ -998,13 +1182,13 @@ async def fetch_resources(data: dict[str, Any]) -> tuple[Image.Image, Image.Imag
     # 封面取原图,不加 CDN 缩放后缀:渲染字号按封面高度等比缩放,低分辨率素材会导致整卡模糊
     owner = data.get("owner") or {}
     texts = [
-        str(data.get("title") or ""),
-        str(owner.get("name") or ""),
-        str(data.get("desc") or "")[:4000],
+        str(data.get("title") or "")[:256],
+        str(owner.get("name") or "")[:128],
+        str(data.get("desc") or "")[:512],
     ]
     cover, avatar, _ = await asyncio.gather(
-        open_from_url(data["pic"]),
-        open_from_url(str(owner["face"]) + "@240w_240h_1c"),
+        open_from_url(str(data["pic"])),
+        _open_avatar_from_url(str(owner["face"]) + "@240w_240h_1c"),
         prefetch_emojis(texts),
     )
     return cover, avatar

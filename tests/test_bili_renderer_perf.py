@@ -96,6 +96,11 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         website_module._LAST_PARSED.clear()
         website_module._EVENT_TEXT_CACHE.clear()
+        website_module._clear_bili_runtime_state()
+        renderer_module._emoji_missing_until.clear()
+        renderer_module._emoji_disk_present.clear()
+        renderer_module._b23_cache.clear()
+        renderer_module._avatar_bytes_cache.clear()
         website_module._last_temp_cleanup = None
         website_module._temp_cleanup_running = False
 
@@ -414,6 +419,217 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, ["https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/svg/1f600.svg"])
         self.assertEqual(cached, b"<svg>emoji</svg>")
 
+    async def test_twemoji_404_is_negatively_cached_and_inflight_is_coalesced(self) -> None:
+        calls: list[str] = []
+
+        class FakeResponse:
+            status = 404
+
+            async def __aenter__(self) -> "FakeResponse":
+                await asyncio.sleep(0.02)
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                return None
+
+        class FakeSession:
+            closed = False
+
+            def get(self, url: str, **_kwargs: Any) -> FakeResponse:
+                calls.append(url)
+                return FakeResponse()
+
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(renderer_module, "_TWEMOJI_DIR", temp_dir),
+            patch.object(renderer_module, "_get_session", AsyncMock(return_value=FakeSession())),
+        ):
+            await asyncio.gather(
+                renderer_module.prefetch_emojis(["⚠️"]),
+                renderer_module.prefetch_emojis(["⚠️"]),
+            )
+            await renderer_module.prefetch_emojis(["⚠️"])
+
+        self.assertEqual(calls, ["https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/svg/26a0.svg"])
+
+    async def test_fetch_bytes_enforces_stream_size_limit(self) -> None:
+        class FakeContent:
+            async def iter_chunked(self, _size: int) -> Any:
+                for chunk in (b"abc", b"def"):
+                    yield chunk
+
+        class FakeResponse:
+            headers: dict[str, str] = {}
+            content = FakeContent()
+
+            async def __aenter__(self) -> "FakeResponse":
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                return None
+
+            @staticmethod
+            def raise_for_status() -> None:
+                return None
+
+        class FakeSession:
+            closed = False
+
+            def get(self, _url: str) -> FakeResponse:
+                return FakeResponse()
+
+        with (
+            patch.object(renderer_module, "_get_session", AsyncMock(return_value=FakeSession())),
+            self.assertRaises(ValueError),
+        ):
+            await renderer_module.fetch_bytes("https://example.com/file", max_bytes=5)
+        self.assertEqual(
+            renderer_module._normalize_bili_media_url("http://i0.hdslb.com/bfs/a.jpg"),
+            "https://i0.hdslb.com/bfs/a.jpg",
+        )
+
+    async def test_b23_head_resolution_uses_ttl_cache(self) -> None:
+        head_calls = 0
+
+        class FakeResponse:
+            status = 302
+            headers = {"Location": "https://www.bilibili.com/video/BV1xx411c7mD"}
+
+            async def __aenter__(self) -> "FakeResponse":
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                return None
+
+        class FakeSession:
+            closed = False
+
+            def head(self, _url: str, **_kwargs: Any) -> FakeResponse:
+                nonlocal head_calls
+                head_calls += 1
+                return FakeResponse()
+
+        with patch.object(renderer_module, "_get_session", AsyncMock(return_value=FakeSession())):
+            first = await renderer_module.resolve_b23_bv("https://b23.tv/abc")
+            second = await renderer_module.resolve_b23_bv("https://b23.tv/abc")
+
+        self.assertEqual(first, "BV1xx411c7mD")
+        self.assertEqual(second, first)
+        self.assertEqual(head_calls, 1)
+
+    async def test_avatar_bytes_cache_avoids_repeated_download(self) -> None:
+        _, _, avatar = make_render_inputs()
+        buffer = BytesIO()
+        avatar.save(buffer, format="PNG")
+        fetch = AsyncMock(return_value=buffer.getvalue())
+        with patch.object(renderer_module, "fetch_bytes", fetch):
+            first = await renderer_module._avatar_bytes("https://i0.hdslb.com/avatar.jpg")
+            second = await renderer_module._avatar_bytes("https://i0.hdslb.com/avatar.jpg")
+        self.assertEqual(first, second)
+        fetch.assert_awaited_once()
+
+    async def test_bili_card_cache_reused_across_groups(self) -> None:
+        info, cover, avatar = make_render_inputs()
+        jpeg = render(info, cover, avatar)
+        api = Mock()
+        scene = Mock()
+        scene.send = AsyncMock()
+        api.scene.return_value = scene
+        client = Mock()
+        client.api = api
+        first_event = make_event("BV1xx411c7mD")
+        first_event.scene_id = "100"
+        second_event = make_event("BV1xx411c7mD")
+        second_event.scene_id = "200"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            os.makedirs(os.path.join(temp_dir, "temps"), exist_ok=True)
+            with (
+                contextlib.chdir(temp_dir),
+                patch.object(website_module, "_schedule_cleanup_stale_temps"),
+                patch.object(website_module, "get_bv", AsyncMock(return_value=["BV1xx411c7mD"])),
+                patch.object(website_module, "video_info", AsyncMock(return_value=(info, True))) as video_info,
+                patch.object(website_module, "fetch_resources", AsyncMock(return_value=(cover, avatar))),
+                patch.object(website_module, "render", return_value=jpeg),
+                patch.object(website_module, "_rate_limited", return_value=False),
+                patch.object(website_module, "_mark_parsed", Mock()),
+            ):
+                await website_module.Module(client, first_event).handle()
+                await website_module.Module(client, second_event).handle()
+
+        video_info.assert_awaited_once()
+        self.assertEqual(scene.send.await_count, 2)
+
+    async def test_same_session_singleflight_prevents_duplicate_send(self) -> None:
+        info, cover, avatar = make_render_inputs()
+        jpeg = render(info, cover, avatar)
+        api = Mock()
+        scene = Mock()
+        scene.send = AsyncMock()
+        api.scene.return_value = scene
+        client = Mock()
+        client.api = api
+        event = make_event("BV1xx411c7mD")
+        calls = 0
+
+        async def video_info(bv: str) -> tuple[dict[str, Any], bool]:
+            nonlocal calls
+            del bv
+            calls += 1
+            await asyncio.sleep(0.03)
+            return info, True
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            os.makedirs(os.path.join(temp_dir, "temps"), exist_ok=True)
+            with (
+                contextlib.chdir(temp_dir),
+                patch.object(website_module, "_schedule_cleanup_stale_temps"),
+                patch.object(website_module, "get_bv", AsyncMock(return_value=["BV1xx411c7mD"])),
+                patch.object(website_module, "video_info", side_effect=video_info),
+                patch.object(website_module, "fetch_resources", AsyncMock(return_value=(cover, avatar))),
+                patch.object(website_module, "render", return_value=jpeg),
+                patch.object(website_module, "_rate_limited", return_value=False),
+                patch.object(website_module, "_mark_parsed", Mock()),
+            ):
+                await asyncio.gather(
+                    website_module.Module(client, event).handle(),
+                    website_module.Module(client, event).handle(),
+                )
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(scene.send.await_count, 1)
+
+    async def test_multiple_bv_send_is_streamed_by_completion(self) -> None:
+        api = Mock()
+        scene = Mock()
+        send_times: list[float] = []
+
+        async def send(_message: Any) -> None:
+            send_times.append(time.perf_counter())
+
+        scene.send = AsyncMock(side_effect=send)
+        api.scene.return_value = scene
+        client = Mock()
+        client.api = api
+        event = make_event("BV1xx411c7mD BV1yy411c7mE")
+
+        async def prepare(bv: str) -> tuple[str, dict[str, Any], str]:
+            await asyncio.sleep(0.15 if bv.endswith("mD") else 0.02)
+            return bv, {"title": bv}, f"/tmp/{bv}.jpg"
+
+        started = time.perf_counter()
+        with (
+            patch.object(website_module, "_schedule_cleanup_stale_temps"),
+            patch.object(website_module, "get_bv", AsyncMock(return_value=["BV1xx411c7mD", "BV1yy411c7mE"])),
+            patch.object(website_module, "_prepare_bili_card", side_effect=prepare),
+            patch.object(website_module, "_rate_limited", return_value=False),
+            patch.object(website_module, "_mark_parsed", Mock()),
+        ):
+            await website_module.Module(client, event).handle()
+
+        self.assertEqual(scene.send.await_count, 2)
+        self.assertLess(send_times[0] - started, 0.08)
+
     async def test_wrap_cache_keys_and_bbox_are_thread_local_and_size_aware(self) -> None:
         large = renderer_module._load_font(renderer_module.FONT_REGULAR, 60)
         large_again = renderer_module._load_font(renderer_module.FONT_REGULAR, 60)
@@ -470,14 +686,18 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 factory.assert_called_once()
                 timeout = factory.call_args.kwargs["timeout"]
                 self.assertEqual((timeout.total, timeout.connect), (15, 5))
-                connector.assert_called_once_with(limit=16)
+                connector.assert_called_once_with(limit=16, limit_per_host=8, ttl_dns_cache=300)
                 await renderer_module.aclose_session()
                 fake_session.close.assert_awaited_once()
 
-            with patch.object(website_module, "aclose_session", AsyncMock()) as close_session:
+            with (
+                patch.object(website_module, "aclose_session", AsyncMock()) as close_session,
+                patch.object(website_module, "shutdown_renderer") as shutdown_renderer,
+            ):
                 website_module.unload()
                 await asyncio.sleep(0)
             close_session.assert_awaited_once()
+            shutdown_renderer.assert_called_once()
         finally:
             renderer_module._http_session = old_session
 
