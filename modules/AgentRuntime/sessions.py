@@ -263,7 +263,6 @@ class SessionManager:
             core.last_used = time.monotonic()
             return core
         core = self._create_core(key)
-        core.sub_manager = self.owner.sub_manager
         return core
 
     async def aget_core(self, scene_type: Literal["group", "private"], scene_id: int) -> AgentCore:
@@ -280,7 +279,6 @@ class SessionManager:
                 return core
             preloaded = await asyncio.to_thread(_preload_core_state, key)
             core = self._create_core(key, preloaded=preloaded)
-            core.sub_manager = self.owner.sub_manager
             return core
 
     def core_for_key(self, key: SessionKey) -> AgentCore:

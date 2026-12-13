@@ -65,8 +65,6 @@ from modules.AgentRuntime.profiles import load_profiles as _runtime_load_profile
 from modules.AgentRuntime.profiles import save_profiles as _save_profiles
 from modules.AgentRuntime.sessions import SessionManager as _SessionManager
 from modules.AgentRuntime.sticker_store import collect_sticker, get_sticker_store
-from modules.AgentRuntime.subagents import SubAgent
-from modules.AgentRuntime.subagents import SubAgentManager as _SubAgentManager
 from modules.AgentRuntime.tool_text import build_tools_section as _build_tools_section
 from modules.AgentRuntime.tool_text import func_status_text as _func_status_text
 from modules.AgentRuntime.tool_text import parse_duration_minutes as _parse_duration_minutes
@@ -112,13 +110,6 @@ OUTPUT_RULE = """## 你的输出
 - 如果暂时不需要表达任何内容,content 也必须是 `{}`,不能为空字符串。
 
 如果需要与应用互动，**唯一正确方法是调用工具**
-"""
-
-SUBAGENT_RULE = """# SubAgent 通讯规则
-
-- 任务完成、进度、结果汇报一律使用 `sub_report` 且 `need_response=False`,报告完即可继续或结束,不得挂起等待。
-- **仅当确实需要主 Agent 提供决策、授权或额外信息、且没有它你就无法继续时**,才使用 `need_response=True`,并在报告中明确提出需要回答的问题。
-- 等待回复期间保持暂停,不要重复报告相同内容。
 """
 
 MAIN_CONTEXT_RULE = """# 多上下文协作
@@ -380,10 +371,6 @@ AGENT_HELP = (
     "  模型名保留空格和大小写,例如 Claude Fable 5.1\n"
 )
 
-# Runtime internals are implemented in AgentRuntime; aliases preserve historical
-# private names used by existing imports and module adapters.
-_SubAgent = SubAgent
-
 _white: dict[int, set[int]] = {int(k): set(v) for k, v in (config.others.get("agent_white") or {}).items()}
 
 
@@ -451,7 +438,6 @@ class _Agent:
         self.session_manager: _SessionManager | None = None
         self.api_manager = ApiProfileManager.load(config.others)
         self.collectors: dict[SessionKey, _Collector] = {}
-        self.sub_manager: _SubAgentManager | None = None
         self.api_wizard: _ApiProfileWizard | None = None
         self.heartbeat_task: asyncio.Task[Any] | None = None
         self.memory_warmup_task: asyncio.Task[Any] | None = None
@@ -659,9 +645,7 @@ class _Agent:
     async def on_event(self, actions: ClientAPI, event: Event) -> None:
         if self.session_manager is None:
             self.actions = actions
-            self.sub_manager = _SubAgentManager(self, _AgentCore)
             self.session_manager = _SessionManager(self, actions, api_manager=self.api_manager)
-            self.session_manager.system_core.sub_manager = self.sub_manager
             self.api_wizard = _ApiProfileWizard(self.session_manager.api_manager)
             if config.others.get("agent_memory_warmup", True) and self.memory_warmup_task is None:
                 self.memory_warmup_task = asyncio.create_task(self._warmup_memory())

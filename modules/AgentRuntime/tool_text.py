@@ -2,7 +2,7 @@
 
 import re
 import time
-from typing import Any
+from typing import Any, Literal
 
 from modules.AgentTools.registry import ToolRegistry
 
@@ -20,7 +20,7 @@ def format_remain(secs: float) -> str:
     return f"{secs // 86400}天{(secs % 86400) // 3600}小时"
 
 
-def build_tools_section(role: str = "main") -> str:
+def build_tools_section(role: Literal["main", "system"] = "main") -> str:
     cached = _TOOLS_SECTION_CACHE.get(role)
     if cached is not None and cached[0] == ToolRegistry._version:
         return cached[1]

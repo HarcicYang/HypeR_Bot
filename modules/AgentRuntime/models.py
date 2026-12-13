@@ -9,7 +9,6 @@ HISTORY_PATH = "./temps/agent_history.json"
 TASKS_PATH = "./temps/agent_tasks.json"
 SESSIONS_PATH = "./temps/agent_sessions"
 SYSTEM_PATH = "./temps/agent_system"
-REPORT_TIMEOUT = 300
 
 # config.json 由多个模块直接读写；所有读改写路径共用此锁，避免互相覆盖。
 CONFIG_WRITE_LOCK = threading.RLock()

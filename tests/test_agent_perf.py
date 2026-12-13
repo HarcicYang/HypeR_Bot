@@ -396,7 +396,6 @@ class AgentPerformanceTests(unittest.IsolatedAsyncioTestCase):
             core = _new_core()
             core._api_fingerprint = "test"
             core.session_key = None
-            core._base_prompt = None
             core._prompt_state = None
             core.history = [{"role": "system", "content": "old"}]
             core._build_system_prompt_for_role = Mock(side_effect=["first prompt", "second prompt"])

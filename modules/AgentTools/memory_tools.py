@@ -9,7 +9,6 @@ class MemoryTools(AgentToolBase):
         scenes=("system",),
         group="memory",
         main_visible=False,
-        sub_visible=False,
         system_visible=False,
         parallel_safe=False,
     )
@@ -22,7 +21,6 @@ class MemoryTools(AgentToolBase):
         scenes=("system",),
         group="memory",
         main_visible=False,
-        sub_visible=False,
         system_visible=True,
         parallel_safe=False,
     )

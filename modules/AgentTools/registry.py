@@ -177,17 +177,13 @@ class ToolRegistration:
     schema: dict[str, Any]
     required: list[str]
     hints: dict[str, Any]  # 参数类型注解(用于参数注入时的类型强制转换)
-    release: bool = False  # 调用后释放本轮:主 Agent 不再请求后续 Completion(用于投喂 SubAgent 等长程任务)
-    group: str = "general"  # 工具分组(声明用途分类,如 qq/info/code/github/memory/subagent)
+    group: str = "general"  # 工具分组(声明用途分类,如 qq/info/code/github/memory)
     main_visible: bool = True  # 主 Agent 可见
-    sub_visible: bool = True  # SubAgent 可见
     system_visible: bool = False  # System Context 可见(默认最小权限工具集)
     preserve: bool = False  # 大结果自动保存全文并返回 content_id
     parallel_safe: bool = True  # 同轮无依赖时可与其他安全工具并发
 
-    def visible_for(self, role: str) -> bool:
-        if role == "sub":
-            return self.sub_visible
+    def visible_for(self, role: Literal["main", "system"]) -> bool:
         if role == "system":
             return self.system_visible
         return self.main_visible
@@ -343,10 +339,8 @@ class ToolRegistry:
         scenes: tuple[str, ...],
         instance: Any,
         method: Callable[..., Any],
-        release: bool = False,
         group: str = "general",
         main_visible: bool = True,
-        sub_visible: bool = True,
         system_visible: bool = False,
         preserve: bool = False,
         parallel_safe: bool = True,
@@ -373,10 +367,8 @@ class ToolRegistry:
             schema={"type": "object", "properties": properties},
             required=required,
             hints=hints,
-            release=release,
             group=group,
             main_visible=main_visible,
-            sub_visible=sub_visible,
             system_visible=system_visible,
             preserve=preserve,
             parallel_safe=parallel_safe,
@@ -385,7 +377,7 @@ class ToolRegistry:
         cls._schema_cache.clear()
 
     @classmethod
-    def schema(cls, role: str = "main") -> list[dict[str, Any]]:
+    def schema(cls, role: Literal["main", "system"] = "main") -> list[dict[str, Any]]:
         """按角色返回可见工具的 OpenAI schema,并按分组和名称确定性排序。"""
         cached = cls._schema_cache.get(role)
         if cached is None or cached[0] != cls._version:
@@ -426,8 +418,6 @@ class ToolRegistry:
         result = await reg.method(ctx, **kwargs)
         if reg.preserve:
             result = await _preserve_large_result(reg, params, ctx, result)
-        if reg.release:
-            ctx.release_requested = True
         return result
 
 
@@ -492,10 +482,8 @@ def tool(
     desc: str = "",
     perm: str = "member",
     scenes: tuple[str, ...] = ("group", "private", "system"),
-    release: bool = False,
     group: str = "general",
     main_visible: bool = True,
-    sub_visible: bool = True,
     system_visible: bool = False,
     preserve: bool = False,
     parallel_safe: bool = True,
@@ -506,10 +494,8 @@ def tool(
             desc,
             perm,
             scenes,
-            release,
             group,
             main_visible,
-            sub_visible,
             system_visible,
             preserve,
             parallel_safe,
@@ -534,28 +520,24 @@ class AgentToolBase:
                 desc,
                 perm,
                 scenes,
-                release,
                 group,
                 main_visible,
-                sub_visible,
                 system_visible,
                 preserve,
                 parallel_safe,
             ) = spec
             ToolRegistry.register(
-                name,
-                desc,
-                perm,
-                scenes,
-                instance,
-                getattr(instance, name),
-                release,
-                group,
-                main_visible,
-                sub_visible,
-                system_visible,
-                preserve,
-                parallel_safe,
+                name=name,
+                desc=desc,
+                perm=perm,
+                scenes=scenes,
+                instance=instance,
+                method=getattr(instance, name),
+                group=group,
+                main_visible=main_visible,
+                system_visible=system_visible,
+                preserve=preserve,
+                parallel_safe=parallel_safe,
             )
 
 
@@ -573,8 +555,7 @@ class ToolContext:
     principal_id: int | None = None  # 触发者 QQ
     self_id: int | None = None  # bot 自身 QQ
     runtime: Any = None  # Agent 核心暴露的受限接口
-    release_requested: bool = False  # 由 release=True 的工具置位:本轮处理应结束(长程任务交给后台)
-    role: Literal["main", "sub", "system"] = "main"
+    role: Literal["main", "system"] = "main"
 
     async def create_msg(self, raw_mess: Any) -> Message:
         new_mess: list[Any] = []

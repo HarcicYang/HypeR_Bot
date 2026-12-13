@@ -198,7 +198,7 @@ async def _build_forward_nodes(
 
 
 class MessageTools(AgentToolBase):
-    @tool(group="qq", sub_visible=False, parallel_safe=False)
+    @tool(group="qq", parallel_safe=False)
     async def send_group_msg(self, ctx: ToolContext, group_id: int, message: SegmentsArg) -> Any:
         """向指定群发送消息。
 
@@ -222,7 +222,7 @@ class MessageTools(AgentToolBase):
         result = await ctx.actions.group(str(group_id)).send(new_mess)
         return f"群消息发送成功：group_id={group_id}，message_id={result.message_id}"
 
-    @tool(group="qq", sub_visible=False, parallel_safe=False)
+    @tool(group="qq", parallel_safe=False)
     async def send_private_msg(self, ctx: ToolContext, user_id: int, message: SegmentsArg) -> Any:
         """向指定用户私聊发送消息（需有对方好友）。
 
@@ -245,7 +245,7 @@ class MessageTools(AgentToolBase):
         result = await ctx.actions.user(str(user_id)).send(new_mess)
         return f"私聊消息发送成功：user_id={user_id}，message_id={result.message_id}"
 
-    @tool(group="qq", sub_visible=False)
+    @tool(group="qq")
     async def poke(self, ctx: ToolContext, user_id: int, group_id: int | None = None) -> str:
         """戳一戳指定用户。
 
@@ -266,7 +266,7 @@ class MessageTools(AgentToolBase):
         await ctx.actions.group(str(group_id)).poke(user_id)
         return f"戳一戳请求已发送：group_id={group_id}，user_id={user_id}"
 
-    @tool(group="qq", sub_visible=False, parallel_safe=False)
+    @tool(group="qq", parallel_safe=False)
     async def collected_send(
         self,
         ctx: ToolContext,
@@ -305,7 +305,7 @@ class MessageTools(AgentToolBase):
         result = await ctx.actions.user(str(user_id)).send(fwd)
         return f"合并转发发送成功：user_id={user_id}，message_id={result.message_id}"
 
-    @tool(group="qq", sub_visible=False)
+    @tool(group="qq")
     async def set_group_reaction(
         self,
         ctx: ToolContext,
@@ -345,7 +345,7 @@ class MessageTools(AgentToolBase):
         target = f"code={code}" if code is not None else f"emoji={emoji}"
         return f"表情回应{action}请求已发送：group_id={group_id}，message_id={message_id}，{target}"
 
-    @tool(group="qq", sub_visible=False, parallel_safe=False)
+    @tool(group="qq", parallel_safe=False)
     async def del_msg(self, ctx: ToolContext, message_id: int) -> str:
         """撤回消息（如果你没有管理员，就只可撤回自己发送的）。
 
@@ -357,7 +357,7 @@ class MessageTools(AgentToolBase):
         await ctx.actions.message(str(message_id)).recall()
         return f"撤回请求已发送：message_id={message_id}"
 
-    @tool(group="qq", sub_visible=False, preserve=True)
+    @tool(group="qq", preserve=True)
     async def get_msg(self, ctx: ToolContext, message_id: int) -> Any:
         """获取消息详情（含发送者、时间、消息段），可用于查看被提及的未收到消息。
 
@@ -371,7 +371,7 @@ class MessageTools(AgentToolBase):
         detail = json.dumps([dataclasses.asdict(seg) for seg in message], ensure_ascii=False, default=str)
         return f"获取消息成功：message_id={message_id}，详情={detail}"
 
-    @tool(group="qq", sub_visible=False, preserve=True)
+    @tool(group="qq", preserve=True)
     async def resolve_forward(self, ctx: ToolContext, forward_id: str) -> str:
         """解析合并转发消息，返回每条消息的发送者昵称与内容（段 JSON）。
 
@@ -384,7 +384,7 @@ class MessageTools(AgentToolBase):
         result = await ctx.runtime.resolve_forward(forward_id)
         return result or "合并转发解析请求已发送，但协议端未返回内容"
 
-    @tool(group="qq", sub_visible=False)
+    @tool(group="qq")
     async def profile_like(self, ctx: ToolContext, user_id: int, times: int) -> str:
         """向指定用户的 QQ 名片进行点赞
 

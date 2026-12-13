@@ -26,7 +26,6 @@ from modules.AgentRuntime.config_io import set_config_other
 from modules.AgentRuntime.dsml import parse_embedded_tool_calls as _parse_embedded_tool_calls
 from modules.AgentRuntime.models import (
     HISTORY_PATH,
-    REPORT_TIMEOUT,
     TASKS_PATH,
     AgentEvent,
     EvType,
@@ -44,14 +43,10 @@ from modules.AgentRuntime.prompts import (
     PROFILE_SUMMARY_MERGE_SYSTEM,
     PROFILE_SUMMARY_SYSTEM,
     ROLE_PROMPT,
-    SUBAGENT_RULE,
     SYSTEM_CONTEXT_PROMPT,
 )
 from modules.AgentRuntime.prompts import (
     build_system_prompt as _build_system_prompt,
-)
-from modules.AgentRuntime.prompts import (
-    web_search_note as _web_search_note,
 )
 from modules.AgentRuntime.tool_text import build_tools_section as _build_tools_section
 from modules.AgentTools.registry import ToolContext, ToolRegistry
@@ -277,14 +272,11 @@ class AgentCore:
         self,
         bot_api: ClientAPI,
         api_manager: ApiProfileManager,
-        system_prompt: str | None = None,
         name: str = "main",
         history_path: str = HISTORY_PATH,
         tasks_path: str = TASKS_PATH,
         memory_path: str = "./temps/agent_memory",
-        notify_main: Any = None,
-        sub_manager: Any = None,
-        role: Literal["main", "sub", "system"] | None = None,
+        role: Literal["main", "system"] = "main",
         session_key: SessionKey | None = None,
         session_manager: Any = None,
         shared_memory: Any = None,
@@ -297,18 +289,15 @@ class AgentCore:
         runtime = api_manager.snapshot()
         self._api_runtime: ApiRuntime = runtime
         self.name = name
-        self.role: Literal["main", "sub", "system"] = role or ("main" if name == "main" else "sub")
+        self.role: Literal["main", "system"] = role
         self._set_api_runtime_attrs(runtime)
         self.session_key = session_key
         self.session_manager = session_manager
-        self._base_prompt = system_prompt
         self.tools: list[Any] = ToolRegistry.schema(role=self.role)
         self.system_prompt = self._build_system_prompt_for_role()
         self.history_path = history_path
         self.tasks_path = tasks_path
         self.memory_path = memory_path
-        self.notify_main = notify_main
-        self.sub_manager = sub_manager
 
         self.extra = {
             "extra_body": {
@@ -351,8 +340,6 @@ class AgentCore:
         )
         self.working = False
         self.pending_notices: list[AgentEvent] = []
-        self.report_waiters: dict[str, asyncio.Future[Any]] = {}
-        self._report_seq = 0
         self._wakeup_pending = False
         self._notice_count = 0
         self._tool_loop_active = False
@@ -1097,94 +1084,10 @@ class AgentCore:
             return "转发消息为空或无法解析"
         return f"转发消息 ({len(lines)} 条):\n" + "\n".join(f"{i + 1}. {line}" for i, line in enumerate(lines))
 
-    # -- SubAgent 管理(仅主 Agent core 可用;SubAgent 调用返回错误) --
-
-    async def sub_create(
-        self, name: str, prompt: str, scene_id: int, scene_type: str, perm_group: PermGroup = "member"
-    ) -> str:
-        if self.sub_manager is None:
-            return "调用不合法：SubAgent 不能创建 SubAgent"
-        return await self.sub_manager.create(
-            name,
-            prompt,
-            scene_type,
-            scene_id,
-            perm_group,
-            self.session_key,
-        )
-
-    async def sub_destroy(self, sub_id: int) -> str:
-        if self.sub_manager is None:
-            return "调用不合法：SubAgent 管理不可用"
-        return await self.sub_manager.destroy(sub_id)
-
-    async def sub_list(self) -> str:
-        if self.sub_manager is None:
-            return "调用不合法：SubAgent 管理不可用"
-        return self.sub_manager.list()
-
-    async def sub_status(self, sub_id: int) -> str:
-        if self.sub_manager is None:
-            return "调用不合法：SubAgent 管理不可用"
-        return self.sub_manager.status(sub_id)
-
-    async def sub_feed(self, sub_id: int, content: str, perm_group: PermGroup = "member") -> str:
-        if self.sub_manager is None:
-            return "调用不合法：SubAgent 管理不可用"
-        return await self.sub_manager.feed(sub_id, content, perm_group)
-
-    async def report(self, content: str, need_response: bool = False) -> str:
-        """SubAgent → 主 Agent 通讯:报告状态/结果/求助,注入主 Agent history。
-
-        need_response=True 时暂停本 SubAgent 工作,等待主 Agent 用 sub_reply(report_id) 回复;
-        每个 report 有唯一 report_id(主 Agent 在 subagent_status 事件中可见)。
-        """
-        if self.notify_main is None:
-            return "调用不合法：仅 SubAgent 可向主 Agent 报告"
-        self._report_seq += 1
-        report_id = f"r{int(time.time())}_{self._report_seq}"
-        self.notify_main(
-            {
-                "action": "report",
-                "report_id": report_id,
-                "source": self.name,
-                "content": content,
-                "need_response": need_response,
-            }
-        )
-        if not need_response:
-            return f"已向主 Agent 报告(#{report_id})"
-        if self.report_waiters:
-            return (
-                f"已有等待主 Agent 回复的 report(#{next(iter(self.report_waiters))}),"
-                "同一时间只能有一个待回复报告;请等待回复或使用 need_response=False"
-            )
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[Any] = loop.create_future()
-        self.report_waiters[report_id] = fut
-        try:
-            reply = await asyncio.wait_for(fut, timeout=REPORT_TIMEOUT)
-        except TimeoutError:
-            return f"主 Agent 未在 {REPORT_TIMEOUT}s 内回复(#{report_id})"
-        finally:
-            self.report_waiters.pop(report_id, None)
-        return f"主 Agent 回复(#{report_id}): {reply}"
-
-    async def sub_reply(self, report_id: str, content: str) -> str:
-        """主 Agent 回复 SubAgent 的 report:向等待中的 SubAgent 投递回复内容。"""
-        if self.sub_manager is None:
-            return "调用不合法：SubAgent 管理不可用"
-        for sub in self.sub_manager.subagents.values():
-            fut = sub.core.report_waiters.get(report_id)
-            if fut is not None and not fut.done():
-                fut.set_result(content)
-                return f"已回复 SubAgent「{sub.name}」的 report #{report_id}"
-        return f"未找到待回复的 report #{report_id}(可能已超时或不存在)"
-
     # -- 通知注入(即时通道) --
 
     def inject_notice(self, ev: AgentEvent) -> None:
-        """把一条事件(如 SubAgent 状态变化)即时写入 history。
+        """把一条内部通知事件即时写入 history。
 
         工具循环进行中(末尾是 assistant(tool_calls),或当前 action 批次的
         function_call 还没全部补上 tool output)时暂挂起:直接插入 user 会破坏
@@ -1193,7 +1096,7 @@ class AgentCore:
         """
         msg = {
             "role": "user",
-            "content": json.dumps({"event": ev.to_dict(), "system_message": "SubAgent 状态通知"}, ensure_ascii=False),
+            "content": json.dumps({"event": ev.to_dict(), "system_message": "Agent 内部通知"}, ensure_ascii=False),
         }
         if self.working or self._tool_loop_active or (self.history and self.history[-1].get("tool_calls")):
             # 请求处理中不能插入 user:下一轮请求可能正在构造 history,统一延后。
@@ -1234,7 +1137,7 @@ class AgentCore:
         if not self.pending_notices:
             return
         for ev in self.pending_notices:
-            data = {"event": ev.to_dict(), "system_message": "SubAgent 状态通知"}
+            data = {"event": ev.to_dict(), "system_message": "Agent 内部通知"}
             self.history.append({"role": "user", "content": json.dumps(data, ensure_ascii=False)})
         self.pending_notices.clear()
 
@@ -1438,38 +1341,21 @@ class AgentCore:
         self._apply_api_runtime(self.api_manager.snapshot())
 
     def _build_system_prompt_for_role(self) -> str:
-        """按角色重建 Main、SubAgent 或 System Context 提示词。"""
-        if self.role == "main":
-            base = _build_system_prompt(
-                api_mode=self.api_mode,
-                web_search=self.web_search,
-                native_multimodal=self.native_multimodal,
-            )
-            if self.session_key is not None:
-                base += f"\n\n# 当前上下文\n\n- 当前上下文标识：`{self.session_key.value}`。"
-            return base
+        """按角色重建 Main 或 System Context 提示词。"""
         if self.role == "system":
             return (
                 SYSTEM_CONTEXT_PROMPT.replace("{output}", OUTPUT_RULE)
                 .replace("{tools}", _build_tools_section(role="system"))
                 .replace("{content}", CONTENT_RULE)
             )
-        base = self._base_prompt or ""
-        tools = _build_tools_section(role="sub")
-        if "{tools}" in base:
-            return base.replace("{output}", OUTPUT_RULE).replace("{tools}", tools) + "\n\n" + CONTENT_RULE
-        return (
-            base
-            + "\n\n# 可用工具\n\n"
-            + tools
-            + "\n\n"
-            + OUTPUT_RULE
-            + "\n\n"
-            + SUBAGENT_RULE
-            + "\n\n"
-            + CONTENT_RULE
-            + _web_search_note(self.api_mode, self.web_search)
+        base = _build_system_prompt(
+            api_mode=self.api_mode,
+            web_search=self.web_search,
+            native_multimodal=self.native_multimodal,
         )
+        if self.session_key is not None:
+            base += f"\n\n# 当前上下文\n\n- 当前上下文标识：`{self.session_key.value}`。"
+        return base
 
     def _current_prompt_state(self) -> tuple[Any, ...]:
         profile_name = ""
@@ -1485,7 +1371,6 @@ class AgentCore:
             profile_value,
             ToolRegistry._version,
             self.session_key.value if self.session_key is not None else None,
-            hash(self._base_prompt),
         )
 
     def _refresh_tools(self) -> None:
@@ -1766,7 +1651,7 @@ class AgentCore:
                 logger.info(f"处理已被用户中止，用时 {duration:.3f}s")
             else:
                 logger.info(f"处理完成，用时 {duration:.3f}s")
-            # 事件处理已结束:此时注入待通知的 SubAgent 状态事件,不会打断 tool_calls 配对
+            # 事件处理已结束:此时注入内部通知,不会打断 tool_calls 配对。
             self._flush_notices()
             await self._finish_pending_summary()
             # 锁已释放,再调度自动总结;任务内部自行抢锁,与后续事件处理串行。
@@ -1873,9 +1758,6 @@ class AgentCore:
                     await self._finish_pending_summary()
                     self._flush_notices()
                     self._tool_loop_active = False
-                if ctx.release_requested:
-                    logger.info(f"{self.name} 已释放本轮,长程任务交由后台处理")
-                    break
                 if not had_action:
                     break
             await self.save()

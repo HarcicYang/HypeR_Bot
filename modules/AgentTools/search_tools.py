@@ -27,7 +27,7 @@ def _do_search(
 
 
 class SearchTools(AgentToolBase):
-    @tool(scenes=("group", "private", "system"), group="search", sub_visible=True)
+    @tool(scenes=("group", "private", "system"), group="search")
     async def web_search(
         self,
         ctx: ToolContext,

@@ -22,13 +22,6 @@ OUTPUT_RULE = """## 你的输出
 如果需要与应用互动，**唯一正确方法是调用工具**
 """
 
-SUBAGENT_RULE = """# SubAgent 通讯规则
-
-- 任务完成、进度、结果汇报一律使用 `sub_report` 且 `need_response=False`,报告完即可继续或结束,不得挂起等待。
-- **仅当确实需要主 Agent 提供决策、授权或额外信息、且没有它你就无法继续时**,才使用 `need_response=True`,并在报告中明确提出需要回答的问题。
-- 等待回复期间保持暂停,不要重复报告相同内容。
-"""
-
 CONTENT_RULE = """# 长内容读取
 
 - 工具结果出现 `content_id` 时,表示完整内容已经保存,当前 `预览` 不是全文。
@@ -323,7 +316,6 @@ __all__ = [
     "PROFILE_SUMMARY_SYSTEM",
     "ROLE_PROMPT",
     "STICKER_RULE",
-    "SUBAGENT_RULE",
     "SYSTEM_CONTEXT_PROMPT",
     "SYSTEM_INSTRUCTIONS",
     "build_system_prompt",
