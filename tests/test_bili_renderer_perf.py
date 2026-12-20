@@ -702,6 +702,10 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
         assert isinstance(center_px, int)
         self.assertGreater(center_px, 0)
 
+        fallback_font = renderer_module._load_font("/nonexistent/NotoSansCJK-Medium.ttc", 30)
+        self.assertIsInstance(fallback_font, renderer_module.ImageFont.FreeTypeFont)
+        self.assertGreater(fallback_font.getlength("4.6万"), 60.0)
+
         info, cover, avatar = make_render_inputs()
         square_cover = cover.resize((640, 640))
         minimal_info: dict[str, Any] = {

@@ -42,17 +42,42 @@ if platform.system() == "Windows":
         FONT_MEDIUM,
     )
 else:
-    FONT_BOLD = "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"
-    FONT_REGULAR = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
-    FONT_MEDIUM = "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc"
+    FONT_BOLD = _pick_existing_font(
+        (
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ),
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+    )
+    FONT_REGULAR = _pick_existing_font(
+        (
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ),
+        FONT_BOLD,
+    )
+    FONT_MEDIUM = _pick_existing_font(
+        (
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Medium.ttc",
+        ),
+        FONT_REGULAR,
+    )
     FONT_MONO = _pick_existing_font(
         (
             "/usr/share/fonts/TTF/JetBrainsMono-Medium.ttf",
             "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
             "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
         ),
-        FONT_MEDIUM,
+        FONT_REGULAR,
     )
 
 _BILI_PINK = (251, 114, 153)
@@ -640,10 +665,15 @@ def _load_font(path: str, size: int) -> _Font:
     if cached is not None:
         cache.move_to_end(key)
         return cached
-    try:
-        font: _Font = ImageFont.truetype(path, size, index=0)
-    except OSError:
-        font = ImageFont.load_default()
+    font: _Font | None = None
+    for candidate in dict.fromkeys((path, FONT_REGULAR, FONT_BOLD)):
+        try:
+            font = ImageFont.truetype(candidate, size, index=0)
+            break
+        except OSError:
+            continue
+    if font is None:
+        font = ImageFont.load_default(size=size)
     cache[key] = font
     while len(cache) > _FONT_CACHE_LIMIT:
         cache.popitem(last=False)
@@ -1779,15 +1809,15 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
     draw = ImageDraw.Draw(canvas, "RGBA")
     glow_scale = _clamp_f(h / 1000.0, 0.55, 1.35)
 
-    pad_x = _scale(h, 0.048)
-    pad_top = _scale(h, 0.038)
-    pad_bot = _scale(h, 0.042)
+    pad_x = _scale(h, 0.044)
+    pad_top = _scale(h, 0.036)
+    pad_bot = _scale(h, 0.040)
 
     # 1. 顶部左上胶囊：粉色小电视 + bilibili（可选单级分区名，无分区自动优雅降级）
     zone = _video_zone(info)
     left_pill_text = f"bilibili · {zone}" if zone else "bilibili"
-    font_top = _load_font(FONT_MEDIUM, _scale(h, 0.026))
-    tv_size = _scale(h, 0.030)
+    font_top = _load_font(FONT_MEDIUM, _scale(h, 0.032))
+    tv_size = _scale(h, 0.036)
     tv_mask = _tv_icon(tv_size)
     # 小电视天线在上半部，视觉屏幕主体略偏下，轻微上提 0.045*size 与文字视觉中线完全平齐
     _draw_tonal_pill(
@@ -1799,12 +1829,12 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
         fill_rgb=pal["primary_container"],
         fg_rgb=pal["on_primary_container"],
         fill_alpha=0.72,
-        pad_x=_scale(h, 0.022),
-        pad_y=_scale(h, 0.013),
+        pad_x=_scale(h, 0.024),
+        pad_y=_scale(h, 0.015),
         ref_sample="bilibili中0",
         icon_mask=tv_mask,
         icon_rgb=_BILI_PINK,
-        icon_gap=_scale(h, 0.011),
+        icon_gap=_scale(h, 0.012),
         icon_y_bias=-tv_size * 0.045,
         glow_scale=glow_scale,
     )
@@ -1815,9 +1845,9 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
     right_parts = [part for part in (duration_text, bvid_text) if part]
     if right_parts:
         right_pill_text = " · ".join(right_parts)
-        font_mono_top = _load_font(FONT_MONO, _scale(h, 0.024))
-        r_pad_x = _scale(h, 0.022)
-        r_pad_y = _scale(h, 0.013)
+        font_mono_top = _load_font(FONT_MONO, _scale(h, 0.030))
+        r_pad_x = _scale(h, 0.024)
+        r_pad_y = _scale(h, 0.015)
         est_rw = round(r_pad_x * 2 + font_mono_top.getlength(right_pill_text))
         _draw_tonal_pill(
             canvas,
@@ -1834,12 +1864,12 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
             glow_scale=glow_scale * 0.95,
         )
 
-    # 3. 底部信息布局：有简介时采用 60% / 36% 黄金双栏，无简介时左栏自动舒展全宽
+    # 3. 底部信息布局：有简介时采用 61% / 35% 黄金双栏，无简介时左栏自动舒展全宽
     desc_clean = _clean_desc(info.get("desc"))
     usable_w = w - pad_x * 2
-    col_gap = _scale(h, 0.042)
+    col_gap = _scale(h, 0.038)
     if desc_clean and usable_w >= _scale(h, 0.9):
-        right_w = round(usable_w * 0.36)
+        right_w = round(usable_w * 0.35)
         left_w = usable_w - right_w - col_gap
         right_x = w - pad_x - right_w
     else:
@@ -1849,12 +1879,12 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
 
     # 4. 底部统计数据胶囊（固定统一参考基线 + 图标墨迹中线严格对齐 + 方案 B 彩色语义图标）
     stat = info.get("stat") or {}
-    font_stat = _load_font(FONT_MEDIUM, _scale(h, 0.028))
-    stat_icon_size = _scale(h, 0.028)
-    stat_icon_gap = _scale(h, 0.009)
-    stat_item_gap = _scale(h, 0.028)
+    font_stat = _load_font(FONT_MEDIUM, _scale(h, 0.034))
+    stat_icon_size = _scale(h, 0.034)
+    stat_icon_gap = _scale(h, 0.010)
+    stat_item_gap = _scale(h, 0.026)
     stat_pad_x = _scale(h, 0.028)
-    stat_pill_h = _scale(h, 0.062)
+    stat_pill_h = _scale(h, 0.072)
     stat_ref_mid = _ref_ink_mid(font_stat, "0123456789万亿kM")
 
     stat_specs: list[tuple[str, str, tuple[int, int, int]]] = [
@@ -1876,12 +1906,12 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
     uploader = str(owner.get("name") or "").strip()
     pubdate_text = _fmt_date(info.get("pubdate"))
 
-    avatar_size = _scale(h, 0.072)
+    avatar_size = _scale(h, 0.080)
     avatar_gap = _scale(h, 0.020)
     up_stat_gap = _scale(h, 0.024)
-    font_up = _load_font(FONT_BOLD, _scale(h, 0.035))
-    font_date = _load_font(FONT_MONO, _scale(h, 0.022))
-    up_emoji_h = _scale(h, 0.035)
+    font_up = _load_font(FONT_BOLD, _scale(h, 0.040))
+    font_date = _load_font(FONT_MONO, _scale(h, 0.026))
+    up_emoji_h = _scale(h, 0.040)
 
     min_up_w = _scale(h, 0.16)
     same_row_up_budget = left_w - avatar_size - avatar_gap - up_stat_gap - stat_pill_w
@@ -1891,7 +1921,7 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
     stat_pill_x = pad_x
     if stack_stats:
         up_max_w = max(1, left_w - avatar_size - avatar_gap)
-        stat_pill_y = meta_y - _scale(h, 0.020) - stat_pill_h
+        stat_pill_y = meta_y - _scale(h, 0.022) - stat_pill_h
         title_anchor_y = stat_pill_y
     else:
         up_max_w = same_row_up_budget
@@ -1922,7 +1952,7 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
     if uploader_shown and pubdate_text:
         date_ref_bb = font_date.getbbox("0123456789-")
         date_ink_h = date_ref_bb[3] - date_ref_bb[1]
-        line_gap = _scale(h, 0.010)
+        line_gap = _scale(h, 0.011)
         total_h = up_ink_h + line_gap + date_ink_h
         block_top = avatar_mid_y - total_h / 2.0
         up_y = round(block_top - up_ref_bb[1])
@@ -1976,10 +2006,10 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
 
     # 6. 主标题（2 行 + 视觉悬挂对齐 + 避头点 + 柔和投影）
     title = str(info.get("title") or "").strip()
-    font_title = _load_font(FONT_BOLD, _scale(h, 0.062))
-    title_emoji_h = _scale(h, 0.060)
+    font_title = _load_font(FONT_BOLD, _scale(h, 0.066))
+    title_emoji_h = _scale(h, 0.064)
     title_lines = _wrap_mixed_ellipsis(title, font_title, left_w, title_emoji_h, max_lines=2)
-    title_step = _scale(h, 0.082)
+    title_step = _scale(h, 0.086)
     title_gap = _scale(h, 0.030)
     if title_lines:
         title_ref_bb = font_title.getbbox("测Ag")
@@ -2001,20 +2031,20 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
 
     # 7. 右下角 Tonal Borderless 简介卡 + 发光强调竖条（按首末行真实墨迹上下对齐）
     if right_w > 0 and desc_clean:
-        font_desc = _load_font(FONT_REGULAR, _scale(h, 0.027))
-        desc_emoji_h = _scale(h, 0.027)
+        font_desc = _load_font(FONT_REGULAR, _scale(h, 0.031))
+        desc_emoji_h = _scale(h, 0.031)
         desc_pad_x = _scale(h, 0.022)
-        bar_w = max(3, _scale(h, 0.0038))
+        bar_w = max(4, _scale(h, 0.004))
         bar_gap = _scale(h, 0.016)
         desc_text_x = right_x + desc_pad_x + bar_w + bar_gap
         desc_max_w = right_w - (desc_pad_x * 2 + bar_w + bar_gap)
         desc_lines = _wrap_mixed_ellipsis(desc_clean, font_desc, desc_max_w, desc_emoji_h, max_lines=4)
         if desc_lines:
-            desc_step = _scale(h, 0.042)
+            desc_step = _scale(h, 0.047)
             desc_ref_bb = font_desc.getbbox("测Ag")
             desc_ink_h = desc_ref_bb[3] - desc_ref_bb[1]
             text_span_h = (len(desc_lines) - 1) * desc_step + desc_ink_h
-            box_pad_y = _scale(h, 0.025)
+            box_pad_y = _scale(h, 0.024)
             box_h = round(text_span_h + box_pad_y * 2)
             box_y1 = h - pad_bot
             box_y0 = box_y1 - box_h
