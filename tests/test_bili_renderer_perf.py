@@ -83,13 +83,16 @@ def make_json_event(payload: str) -> Mock:
 def clear_render_caches() -> None:
     renderer_module._emoji_img_cache.clear()
     renderer_module._bbox_cache.clear()
+    renderer_module._length_cache.clear()
     renderer_module._cjk_char_w.clear()
     renderer_module._gradient_ramp_cache.clear()
     renderer_module._gradient_mask_cache.clear()
     renderer_module._avatar_mask_cache.clear()
     renderer_module._bar_mask_cache.clear()
     renderer_module._rounded_mask_cache.clear()
+    renderer_module._rounded_corner_cache.clear()
     renderer_module._glow_mask_cache.clear()
+    renderer_module._glow_tile_cache.clear()
     renderer_module._tonal_top_grad_cache.clear()
     renderer_module._tonal_bot_grad_cache.clear()
     renderer_module._tv_icon_cache.clear()
@@ -109,7 +112,9 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
         renderer_module._emoji_missing_until.clear()
         renderer_module._emoji_disk_present.clear()
         renderer_module._b23_cache.clear()
+        renderer_module._b23_inflight.clear()
         renderer_module._avatar_bytes_cache.clear()
+        renderer_module._avatar_img_cache.clear()
         website_module._last_temp_cleanup = None
         website_module._temp_cleanup_running = False
 
@@ -677,7 +682,10 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(renderer_module._avatar_mask_cache), renderer_module._AVATAR_MASK_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._bar_mask_cache), renderer_module._BAR_MASK_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._rounded_mask_cache), renderer_module._ROUNDED_MASK_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._rounded_corner_cache), renderer_module._ROUNDED_CORNER_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._glow_mask_cache), renderer_module._GLOW_MASK_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._glow_tile_cache), renderer_module._GLOW_TILE_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._length_cache), renderer_module._LENGTH_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._tonal_top_grad_cache), renderer_module._TONAL_GRAD_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._tonal_bot_grad_cache), renderer_module._TONAL_GRAD_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._tv_icon_cache), renderer_module._TV_ICON_CACHE_LIMIT)
@@ -817,6 +825,104 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(max_active, 2)
         self.assertEqual(scene.send.await_count, 2)
+
+    async def test_b23_concurrent_resolution_is_coalesced(self) -> None:
+        head_calls = 0
+
+        class FakeResponse:
+            status = 302
+            headers = {"Location": "https://www.bilibili.com/video/BV1xx411c7mD"}
+
+            async def __aenter__(self) -> "FakeResponse":
+                await asyncio.sleep(0.02)
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                return None
+
+        class FakeSession:
+            closed = False
+
+            def head(self, _url: str, **_kwargs: Any) -> FakeResponse:
+                nonlocal head_calls
+                head_calls += 1
+                return FakeResponse()
+
+        with patch.object(renderer_module, "_get_session", AsyncMock(return_value=FakeSession())):
+            first, second = await asyncio.gather(
+                renderer_module.resolve_b23_bv("https://b23.tv/coalesce"),
+                renderer_module.resolve_b23_bv("https://b23.tv/coalesce"),
+            )
+
+        self.assertEqual(first, "BV1xx411c7mD")
+        self.assertEqual(second, first)
+        self.assertEqual(head_calls, 1)
+
+    async def test_open_avatar_reuses_decoded_image_and_returns_independent_copy(self) -> None:
+        _, _, avatar = make_render_inputs()
+        buffer = BytesIO()
+        avatar.save(buffer, format="JPEG")
+        decode_calls = 0
+        original_decode = renderer_module._decode_image
+
+        def counting_decode(raw: bytes, **kwargs: Any) -> Image.Image:
+            nonlocal decode_calls
+            decode_calls += 1
+            return original_decode(raw, **kwargs)
+
+        with (
+            patch.object(renderer_module, "fetch_bytes", AsyncMock(return_value=buffer.getvalue())) as fetch,
+            patch.object(renderer_module, "_decode_image", side_effect=counting_decode),
+        ):
+            first = await renderer_module._open_avatar_from_url("http://i0.hdslb.com/bfs/face/test.jpg")
+            first.close()
+            second = await renderer_module._open_avatar_from_url("https://i0.hdslb.com/bfs/face/test.jpg")
+            self.assertEqual(second.size, avatar.size)
+            second.close()
+
+        fetch.assert_awaited_once()
+        self.assertEqual(decode_calls, 1)
+
+    async def test_multiple_bv_sends_run_concurrently(self) -> None:
+        api = Mock()
+        scene = Mock()
+        active_sends = 0
+        max_active_sends = 0
+
+        async def send(_message: Any) -> None:
+            nonlocal active_sends, max_active_sends
+            active_sends += 1
+            max_active_sends = max(max_active_sends, active_sends)
+            await asyncio.sleep(0.03)
+            active_sends -= 1
+
+        scene.send = AsyncMock(side_effect=send)
+        api.scene.return_value = scene
+        client = Mock()
+        client.api = api
+        event = make_event("BV1xx411c7mD BV1yy411c7mE")
+
+        async def prepare(bv: str) -> tuple[str, dict[str, Any], str]:
+            return bv, {"title": bv}, f"/tmp/{bv}.jpg"
+
+        with (
+            patch.object(website_module, "_schedule_cleanup_stale_temps"),
+            patch.object(website_module, "get_bv", AsyncMock(return_value=["BV1xx411c7mD", "BV1yy411c7mE"])),
+            patch.object(website_module, "_prepare_bili_card", side_effect=prepare),
+            patch.object(website_module, "_rate_limited", return_value=False),
+            patch.object(website_module, "_mark_parsed", Mock()),
+        ):
+            await website_module.Module(client, event).handle()
+
+        self.assertEqual(max_active_sends, 2)
+        self.assertEqual(scene.send.await_count, 2)
+
+    async def test_preview_http_client_is_reused_and_closed_on_unload(self) -> None:
+        first = await website_module._get_preview_http_client()
+        second = await website_module._get_preview_http_client()
+        self.assertIs(first, second)
+        await website_module._aclose_preview_http_client()
+        self.assertTrue(first.is_closed)
 
 
 if __name__ == "__main__":

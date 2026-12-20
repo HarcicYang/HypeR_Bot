@@ -308,6 +308,47 @@ def _mark_parsed(session: int | None, project: str) -> None:
 
 
 _PREVIEW_USER_AGENT = "Mozilla/5.0 (compatible; HypeRBot/1.0; +https://github.com/HarcicYang/HypeR_Bot)"
+_preview_http_client: httpx.AsyncClient | None = None
+_preview_http_client_loop: asyncio.AbstractEventLoop | None = None
+
+
+async def _get_preview_http_client() -> httpx.AsyncClient:
+    global _preview_http_client, _preview_http_client_loop
+    loop = asyncio.get_running_loop()
+    if _preview_http_client is not None and (
+        _preview_http_client.is_closed
+        or (_preview_http_client_loop is not None and _preview_http_client_loop is not loop)
+    ):
+        old_client = _preview_http_client
+        _preview_http_client = None
+        _preview_http_client_loop = None
+        if not old_client.is_closed:
+            await old_client.aclose()
+    if _preview_http_client is None or _preview_http_client.is_closed:
+        _preview_http_client = httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=10.0,
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+        _preview_http_client_loop = loop
+    return _preview_http_client
+
+
+async def _aclose_preview_http_client() -> None:
+    global _preview_http_client, _preview_http_client_loop
+    client = _preview_http_client
+    _preview_http_client = None
+    _preview_http_client_loop = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
+
+
+def _write_bytes_file(path: str, raw: bytes) -> None:
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "wb") as file:
+        file.write(raw)
 
 
 class _OgImageParser(HTMLParser):
@@ -330,10 +371,8 @@ async def _fetch_page_og_image(page_url: str) -> str | None:
     parser = _OgImageParser()
     resolved_page = page_url
     try:
-        async with (
-            httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client,
-            client.stream("GET", page_url, headers={"User-Agent": _PREVIEW_USER_AGENT}) as response,
-        ):
+        client = await _get_preview_http_client()
+        async with client.stream("GET", page_url, headers={"User-Agent": _PREVIEW_USER_AGENT}) as response:
             if response.status_code != 200:
                 return None
             resolved_page = str(response.url)
@@ -368,8 +407,8 @@ def _is_full_git_sha(value: str) -> bool:
 
 async def _resolve_github_redirect(url: str) -> str:
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-            response = await client.head(url, headers={"User-Agent": _PREVIEW_USER_AGENT})
+        client = await _get_preview_http_client()
+        response = await client.head(url, headers={"User-Agent": _PREVIEW_USER_AGENT})
         if response.status_code < 400:
             return str(response.url)
     except httpx.HTTPError:
@@ -785,6 +824,7 @@ def _clear_bili_runtime_state() -> None:
 
 async def _shutdown_bili_runtime() -> None:
     await aclose_session()
+    await _aclose_preview_http_client()
     shutdown_renderer()
 
 
@@ -838,28 +878,37 @@ class Module(ModuleClass.Module[MessageReceivedEvent]):
                 owned_session_keys.add(session_key)
                 return await _prepare_bili_card(bv)
 
+            async def send_bili(bv: str, data: dict[str, Any], path: str) -> None:
+                try:
+                    await self.api.scene(self.event.scene_type, self.event.scene_id).send(
+                        Message(ImageSegment(source=file_url(path), alt=data.get("title", "")))
+                    )
+                    _mark_parsed(session, f"bili:{bv}")
+                except Exception as e:
+                    ModuleClass.logger.error(f"发送B站视频 {bv} 失败: {e}")
+
             unique_bvs = list(dict.fromkeys(bv_id))
             prepare_tasks = [asyncio.create_task(prepare_bili(bv)) for bv in unique_bvs]
+            send_tasks: list[asyncio.Task[None]] = []
             try:
                 for completed in asyncio.as_completed(prepare_tasks):
                     item = await completed
                     if item is None:
                         continue
                     bv, data, path = item
-                    try:
-                        await self.api.scene(self.event.scene_type, self.event.scene_id).send(
-                            Message(ImageSegment(source=file_url(path), alt=data.get("title", "")))
-                        )
-                        _mark_parsed(session, f"bili:{bv}")
-                    except Exception as e:
-                        ModuleClass.logger.error(f"发送B站视频 {bv} 失败: {e}")
+                    send_tasks.append(asyncio.create_task(send_bili(bv, data, path)))
+                if send_tasks:
+                    await asyncio.gather(*send_tasks, return_exceptions=True)
             finally:
                 for session_key in owned_session_keys:
                     _INFLIGHT_SESSIONS.discard(session_key)
                 for task in prepare_tasks:
                     if not task.done():
                         task.cancel()
-                await asyncio.gather(*prepare_tasks, return_exceptions=True)
+                for send_task in send_tasks:
+                    if not send_task.done():
+                        send_task.cancel()
+                await asyncio.gather(*prepare_tasks, *send_tasks, return_exceptions=True)
 
         try:
             urls = _HTTP_URL_RE.findall(search_text) if "github.com/" in search_text else []
@@ -882,12 +931,10 @@ class Module(ModuleClass.Module[MessageReceivedEvent]):
 
                     path = f"./temps/github_{ghv.file_name}_{uuid.uuid4().hex[:8]}.png"
                     try:
-                        os.makedirs("./temps", exist_ok=True)
-                        image = await ghv.auto()
-                        try:
-                            image.save(path)
-                        finally:
-                            image.close()
+                        if ghv.page_url is None:
+                            raise NotImplementedError
+                        raw_png = await screenshot_url(ghv.page_url)
+                        await asyncio.to_thread(_write_bytes_file, path, raw_png)
                         await self.api.scene(self.event.scene_type, self.event.scene_id).send(
                             Message(ImageSegment(source=file_url(path), alt=ghv.full_name))
                         )
@@ -929,12 +976,10 @@ class Module(ModuleClass.Module[MessageReceivedEvent]):
 
         path = f"./temps/huggingface_{view.file_name}_{uuid.uuid4().hex[:8]}.png"
         try:
-            os.makedirs("./temps", exist_ok=True)
-            image = await view.auto()
-            try:
-                image.save(path)
-            finally:
-                image.close()
+            if view.page_url is None:
+                raise ValueError("Unsupported Hugging Face URL")
+            raw_png = await screenshot_url(view.page_url)
+            await asyncio.to_thread(_write_bytes_file, path, raw_png)
             await self.api.scene(self.event.scene_type, self.event.scene_id).send(
                 Message(ImageSegment(source=file_url(path), alt=view.full_name))
             )

@@ -17,7 +17,7 @@ from typing import Any, cast
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 _Font = ImageFont.ImageFont | ImageFont.FreeTypeFont
 
@@ -109,18 +109,24 @@ _GRADIENT_MASK_CACHE_LIMIT = 6
 _AVATAR_MASK_CACHE_LIMIT = 16
 _BAR_MASK_CACHE_LIMIT = 16
 _ROUNDED_MASK_CACHE_LIMIT = 32
+_ROUNDED_CORNER_CACHE_LIMIT = 16
 _GLOW_MASK_CACHE_LIMIT = 32
+_GLOW_TILE_CACHE_LIMIT = 16
 _TONAL_GRAD_CACHE_LIMIT = 8
 _TV_ICON_CACHE_LIMIT = 16
+_LENGTH_CACHE_LIMIT = 4096
 _base_icons: dict[str, Image.Image] = {}
 _gradient_mask_cache: OrderedDict[tuple[int, int], tuple[int, Image.Image | None]] = OrderedDict()
 _avatar_mask_cache: OrderedDict[int, Image.Image] = OrderedDict()
 _bar_mask_cache: OrderedDict[tuple[int, int], Image.Image] = OrderedDict()
 _rounded_mask_cache: OrderedDict[tuple[int, int, int], Image.Image] = OrderedDict()
+_rounded_corner_cache: OrderedDict[int, Image.Image] = OrderedDict()
 _glow_mask_cache: OrderedDict[tuple[int, int, int, int, int], tuple[int, Image.Image]] = OrderedDict()
+_glow_tile_cache: OrderedDict[tuple[int, int, int], tuple[int, int, Image.Image]] = OrderedDict()
 _tonal_top_grad_cache: OrderedDict[tuple[int, int], Image.Image] = OrderedDict()
 _tonal_bot_grad_cache: OrderedDict[tuple[int, int], tuple[int, Image.Image | None]] = OrderedDict()
 _tv_icon_cache: OrderedDict[int, Image.Image] = OrderedDict()
+_length_cache: OrderedDict[tuple[Any, str], float] = OrderedDict()
 _emoji_missing_until: OrderedDict[str, float] = OrderedDict()
 _emoji_inflight: dict[str, asyncio.Task[None]] = {}
 _emoji_disk_present: set[str] = set()
@@ -129,9 +135,12 @@ _B23_CACHE_LIMIT = 512
 _B23_SUCCESS_TTL = 3600.0
 _B23_FAILURE_TTL = 60.0
 _b23_cache: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+_b23_inflight: dict[str, asyncio.Task[str | None]] = {}
 _AVATAR_BYTES_CACHE_LIMIT = 128
+_AVATAR_IMG_CACHE_LIMIT = 64
 _AVATAR_BYTES_TTL = 1800.0
 _avatar_bytes_cache: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
+_avatar_img_cache: OrderedDict[str, tuple[float, Image.Image]] = OrderedDict()
 _render_executor: ThreadPoolExecutor | None = None
 _render_executor_lock = threading.Lock()
 _SVG_TOKEN_RE = re.compile(r"[MmZzLlHhVvCcSsQqTtAa]|[\d.eE+-]+")
@@ -666,12 +675,21 @@ def _load_font(path: str, size: int) -> _Font:
         cache.move_to_end(key)
         return cached
     font: _Font | None = None
+    layout_basic = getattr(ImageFont, "Layout", None)
+    basic_engine = getattr(layout_basic, "BASIC", None) if layout_basic is not None else None
     for candidate in dict.fromkeys((path, FONT_REGULAR, FONT_BOLD)):
         try:
-            font = ImageFont.truetype(candidate, size, index=0)
+            if basic_engine is not None:
+                font = ImageFont.truetype(candidate, size, index=0, layout_engine=basic_engine)
+            else:
+                font = ImageFont.truetype(candidate, size, index=0)
             break
-        except OSError:
-            continue
+        except (OSError, TypeError):
+            try:
+                font = ImageFont.truetype(candidate, size, index=0)
+                break
+            except OSError:
+                continue
     if font is None:
         font = ImageFont.load_default(size=size)
     cache[key] = font
@@ -748,6 +766,22 @@ def _wrap_by_units(
     return lines[:max_lines] if max_lines is not None else lines
 
 
+def _cached_length(font: _Font, unit: str) -> float:
+    key = (_font_key(font), unit)
+    with _cache_lock:
+        cached = _length_cache.get(key)
+        if cached is not None:
+            _length_cache.move_to_end(key)
+            return cached
+    width = float(font.getlength(unit))
+    with _cache_lock:
+        _length_cache[key] = width
+        _length_cache.move_to_end(key)
+        while len(_length_cache) > _LENGTH_CACHE_LIMIT:
+            _length_cache.popitem(last=False)
+    return width
+
+
 def _wrap_text(text: str, font: _Font, max_width: float, max_lines: int | None = None) -> list[str]:
     if not text:
         return []
@@ -756,7 +790,7 @@ def _wrap_text(text: str, font: _Font, max_width: float, max_lines: int | None =
         font.getlength,
         max_width,
         max_lines=max_lines,
-        unit_measure=font.getlength,
+        unit_measure=lambda unit: _cached_length(font, unit),
     )
 
 
@@ -883,7 +917,7 @@ def _oklch_to_rgb(lightness: float, chroma: float, hue: float) -> tuple[int, int
 
 
 def _extract_cover_seed(cover: Image.Image) -> tuple[int, int, int]:
-    small = cover.resize((48, 27), Image.Resampling.BILINEAR)
+    small = cover.resize((48, 27), Image.Resampling.NEAREST)
     if small.mode != "RGB":
         small = small.convert("RGB")
     raw = small.tobytes()
@@ -995,6 +1029,25 @@ def _tonal_bot_grad_mask(w: int, h: int) -> tuple[int, Image.Image | None]:
     return result
 
 
+def _rounded_corner_tile(r: int) -> Image.Image:
+    with _cache_lock:
+        cached = _rounded_corner_cache.get(r)
+        if cached is not None:
+            _rounded_corner_cache.move_to_end(r)
+            return cached
+    size = r * 2 + 1
+    ss = 2
+    hi = Image.new("L", (size * ss, size * ss), 0)
+    ImageDraw.Draw(hi).rounded_rectangle((0, 0, size * ss - 1, size * ss - 1), radius=r * ss, fill=255)
+    tile = hi.resize((size, size), Image.Resampling.LANCZOS)
+    with _cache_lock:
+        _rounded_corner_cache[r] = tile
+        _rounded_corner_cache.move_to_end(r)
+        while len(_rounded_corner_cache) > _ROUNDED_CORNER_CACHE_LIMIT:
+            _rounded_corner_cache.popitem(last=False)
+    return tile
+
+
 def _rounded_mask(w: int, h: int, radius: int) -> Image.Image:
     r = max(0, min(radius, w // 2, h // 2))
     key = (w, h, r)
@@ -1003,10 +1056,21 @@ def _rounded_mask(w: int, h: int, radius: int) -> Image.Image:
         if cached is not None:
             _rounded_mask_cache.move_to_end(key)
             return cached
-    ss = 2
-    hi = Image.new("L", (w * ss, h * ss), 0)
-    ImageDraw.Draw(hi).rounded_rectangle((0, 0, w * ss - 1, h * ss - 1), radius=r * ss, fill=255)
-    mask = hi.resize((w, h), Image.Resampling.LANCZOS)
+    if r == 0:
+        mask = Image.new("L", (w, h), 255)
+    elif w >= r * 2 and h >= r * 2:
+        tile = _rounded_corner_tile(r)
+        s = tile.width
+        mask = Image.new("L", (w, h), 255)
+        mask.paste(tile.crop((0, 0, r, r)), (0, 0))
+        mask.paste(tile.crop((s - r, 0, s, r)), (w - r, 0))
+        mask.paste(tile.crop((0, s - r, r, s)), (0, h - r))
+        mask.paste(tile.crop((s - r, s - r, s, s)), (w - r, h - r))
+    else:
+        ss = 2
+        hi = Image.new("L", (w * ss, h * ss), 0)
+        ImageDraw.Draw(hi).rounded_rectangle((0, 0, w * ss - 1, h * ss - 1), radius=r * ss, fill=255)
+        mask = hi.resize((w, h), Image.Resampling.LANCZOS)
     with _cache_lock:
         _rounded_mask_cache[key] = mask
         _rounded_mask_cache.move_to_end(key)
@@ -1015,8 +1079,43 @@ def _rounded_mask(w: int, h: int, radius: int) -> Image.Image:
     return mask
 
 
+def _glow_tile(r: int, tight_blur: int, ambient_blur: int) -> tuple[int, int, Image.Image]:
+    """按 (radius, tight_blur, ambient_blur) 缓存九宫格发光小瓦片，支持任意宽高的毫秒级拼接。"""
+    key = (r, tight_blur, ambient_blur)
+    with _cache_lock:
+        cached = _glow_tile_cache.get(key)
+        if cached is not None:
+            _glow_tile_cache.move_to_end(key)
+            return cached
+    pad = max(12, ambient_blur * 2)
+    corner = r + pad + 1
+    inner = r * 2 + 3
+    tw = inner + pad * 2
+    base = _rounded_mask(inner, inner, r)
+
+    tight = Image.new("L", (tw, tw), 0)
+    tight.paste(base.point(lambda p: (p * 138) // 255), (pad, pad))
+    tight = tight.filter(ImageFilter.GaussianBlur(max(1, tight_blur)))
+
+    sw = max(2, tw // 2)
+    amb_small = Image.new("L", (sw, sw), 0)
+    base_small = base.resize((max(1, inner // 2), max(1, inner // 2)), Image.Resampling.BILINEAR)
+    amb_small.paste(base_small.point(lambda p: (p * 74) // 255), (pad // 2, pad // 2))
+    amb_small = amb_small.filter(ImageFilter.GaussianBlur(max(1, ambient_blur // 2)))
+    ambient = amb_small.resize((tw, tw), Image.Resampling.BILINEAR)
+
+    tile = ImageChops.lighter(tight, ambient)
+    result = (pad, corner, tile)
+    with _cache_lock:
+        _glow_tile_cache[key] = result
+        _glow_tile_cache.move_to_end(key)
+        while len(_glow_tile_cache) > _GLOW_TILE_CACHE_LIMIT:
+            _glow_tile_cache.popitem(last=False)
+    return result
+
+
 def _glow_mask(w: int, h: int, radius: int, tight_blur: int, ambient_blur: int) -> tuple[int, Image.Image]:
-    """生成 Tonal Borderless 双层同色弥散外发光的单通道 L 蒙版（半分辨率大模糊提速）。"""
+    """生成 Tonal Borderless 双层同色弥散外发光的单通道 L 蒙版（优先九宫格拼接避免重复模糊）。"""
     r = max(0, min(radius, w // 2, h // 2))
     key = (w, h, r, tight_blur, ambient_blur)
     with _cache_lock:
@@ -1024,24 +1123,51 @@ def _glow_mask(w: int, h: int, radius: int, tight_blur: int, ambient_blur: int) 
         if cached is not None:
             _glow_mask_cache.move_to_end(key)
             return cached
-    pad = max(12, ambient_blur * 2)
+
+    pad, corner, tile = _glow_tile(r, tight_blur, ambient_blur)
     tw, th = w + pad * 2, h + pad * 2
-    base = _rounded_mask(w, h, r)
+    ts = tile.width
+    mid_w = tw - corner * 2
+    mid_h = th - corner * 2
 
-    # 1. 内层紧密光晕 (0 0 8px 2px @ ~54%)
-    tight = Image.new("L", (tw, th), 0)
-    tight.paste(base.point(lambda p: (p * 138) // 255), (pad, pad))
-    tight = tight.filter(ImageFilter.GaussianBlur(max(1, tight_blur)))
+    if mid_w >= 0 and mid_h >= 0:
+        center_px = tile.getpixel((ts // 2, ts // 2))
+        fill_val = center_px if isinstance(center_px, int) else 0
+        combined = Image.new("L", (tw, th), fill_val)
+        # 4 corners
+        combined.paste(tile.crop((0, 0, corner, corner)), (0, 0))
+        combined.paste(tile.crop((ts - corner, 0, ts, corner)), (tw - corner, 0))
+        combined.paste(tile.crop((0, ts - corner, corner, ts)), (0, th - corner))
+        combined.paste(tile.crop((ts - corner, ts - corner, ts, ts)), (tw - corner, th - corner))
+        # top & bottom strips
+        if mid_w > 0:
+            mid_x = ts // 2
+            top_strip = tile.crop((mid_x, 0, mid_x + 1, corner)).resize((mid_w, corner), Image.Resampling.NEAREST)
+            bot_strip = tile.crop((mid_x, ts - corner, mid_x + 1, ts)).resize((mid_w, corner), Image.Resampling.NEAREST)
+            combined.paste(top_strip, (corner, 0))
+            combined.paste(bot_strip, (corner, th - corner))
+        # left & right strips
+        if mid_h > 0:
+            mid_y = ts // 2
+            left_strip = tile.crop((0, mid_y, corner, mid_y + 1)).resize((corner, mid_h), Image.Resampling.NEAREST)
+            right_strip = tile.crop((ts - corner, mid_y, ts, mid_y + 1)).resize(
+                (corner, mid_h), Image.Resampling.NEAREST
+            )
+            combined.paste(left_strip, (0, corner))
+            combined.paste(right_strip, (tw - corner, corner))
+    else:
+        base = _rounded_mask(w, h, r)
+        tight = Image.new("L", (tw, th), 0)
+        tight.paste(base.point(lambda p: (p * 138) // 255), (pad, pad))
+        tight = tight.filter(ImageFilter.GaussianBlur(max(1, tight_blur)))
+        sw, sh = max(2, tw // 2), max(2, th // 2)
+        amb_small = Image.new("L", (sw, sh), 0)
+        base_small = base.resize((max(1, w // 2), max(1, h // 2)), Image.Resampling.BILINEAR)
+        amb_small.paste(base_small.point(lambda p: (p * 74) // 255), (pad // 2, pad // 2))
+        amb_small = amb_small.filter(ImageFilter.GaussianBlur(max(1, ambient_blur // 2)))
+        ambient = amb_small.resize((tw, th), Image.Resampling.BILINEAR)
+        combined = ImageChops.lighter(tight, ambient)
 
-    # 2. 外层弥散光晕 (0 0 28px 8px @ ~28%)，先降采样 2x 模糊再上采样以降低耗时
-    sw, sh = max(2, tw // 2), max(2, th // 2)
-    amb_small = Image.new("L", (sw, sh), 0)
-    base_small = base.resize((max(1, w // 2), max(1, h // 2)), Image.Resampling.BILINEAR)
-    amb_small.paste(base_small.point(lambda p: (p * 74) // 255), (pad // 2, pad // 2))
-    amb_small = amb_small.filter(ImageFilter.GaussianBlur(max(1, ambient_blur // 2)))
-    ambient = amb_small.resize((tw, th), Image.Resampling.BILINEAR)
-
-    combined = ImageChops.lighter(tight, ambient)
     result = (pad, combined)
     with _cache_lock:
         _glow_mask_cache[key] = result
@@ -1061,7 +1187,7 @@ def _paste_tonal_surface(
     blur_radius: int = 8,
     glow_scale: float = 1.0,
 ) -> None:
-    """在 RGB 画布上原地合成无边框同色弥散表面（零硬描边 + 局部轻模糊 + 双层同色发光）。"""
+    """在 RGB 画布上原地合成无边框同色弥散表面（零硬描边 + 半分辨率轻模糊融合 + 双层同色发光）。"""
     x0, y0, x1, y1 = box
     w, h = x1 - x0, y1 - y0
     if w <= 0 or h <= 0:
@@ -1085,13 +1211,16 @@ def _paste_tonal_surface(
         return
     region = canvas.crop((cx0, cy0, cx1, cy1))
     rw, rh = region.size
+    alpha = _clamp_f(fill_alpha, 0.0, 1.0)
     if blur_radius > 0 and rw >= 4 and rh >= 4:
-        small = region.resize((max(2, rw // 2), max(2, rh // 2)), Image.Resampling.BILINEAR)
+        sw, sh = max(2, rw // 2), max(2, rh // 2)
+        small = region.resize((sw, sh), Image.Resampling.BILINEAR)
         small = small.filter(ImageFilter.GaussianBlur(max(1.0, blur_radius / 2.0)))
-        region = small.resize((rw, rh), Image.Resampling.BILINEAR)
-    region = ImageEnhance.Color(region).enhance(1.06)
-    solid = Image.new("RGB", (rw, rh), fill_rgb)
-    blended = Image.blend(region, solid, _clamp_f(fill_alpha, 0.0, 1.0))
+        # 线性混合与双线性插值可交换：在半分辨率下混合减少 75% 像素计算
+        small = Image.blend(small, Image.new("RGB", (sw, sh), fill_rgb), alpha)
+        blended = small.resize((rw, rh), Image.Resampling.BILINEAR)
+    else:
+        blended = Image.blend(region, Image.new("RGB", (rw, rh), fill_rgb), alpha)
     mask = _rounded_mask(w, h, radius)
     if (cx0, cy0, cx1, cy1) != (x0, y0, x1, y1):
         mask = mask.crop((cx0 - x0, cy0 - y0, cx1 - x0, cy1 - y0))
@@ -1157,11 +1286,15 @@ def _wrap_mixed_ellipsis(
     emoji_size: int,
     max_lines: int,
 ) -> list[str]:
-    """中英混排自动折行：带避头点禁则与超出省略号。"""
+    """中英混排自动折行：带安全前窗截断、避头点禁则与超出省略号。"""
     clean = " ".join(text.replace("\r\n", "\n").replace("\n", " ").split())
     if not clean or max_lines <= 0:
         return []
-    raw_lines = _wrap_text_mixed(clean, font, max_width, emoji_size, max_lines=max_lines + 2)
+    # 安全前窗：避免 2000 字长简介尾部 emoji 触发前几行的慢路径 emoji 折行
+    char_budget = max(256, max_lines * 96)
+    truncated_input = len(clean) > char_budget
+    window = clean[:char_budget] if truncated_input else clean
+    raw_lines = _wrap_text_mixed(window, font, max_width, emoji_size, max_lines=max_lines + 2)
     fixed: list[str] = []
     for line in raw_lines:
         if fixed and line and line[0] in _NO_LINE_START_PUNCT:
@@ -1171,7 +1304,7 @@ def _wrap_mixed_ellipsis(
                 fixed.append(rest)
         else:
             fixed.append(line)
-    if len(fixed) <= max_lines:
+    if len(fixed) <= max_lines and not truncated_input:
         return fixed
     kept = fixed[:max_lines]
     last = kept[-1].rstrip()
@@ -1412,39 +1545,55 @@ def _draw_mixed(
     ref_bb = font.getbbox("测Ag")
     ref_mid = y + (ref_bb[1] + ref_bb[3]) / 2.0
 
-    glyphs: list[tuple[float, str, tuple[Any, ...]]] = []
+    # 将连续非 emoji 字符合并为整段 run，减少逐字符 draw.text 与投影开销
+    runs: list[tuple[float, str, tuple[Any, ...]]] = []
     emojis: list[tuple[int, int, Image.Image]] = []
     cursor = x
-    bboxes = _cached_bboxes(font, [ch for ch in text if not _is_emoji(ch)])
+    run_start = x
+    run_chars: list[str] = []
+
+    def flush_run() -> None:
+        nonlocal cursor
+        if not run_chars:
+            return
+        segment = "".join(run_chars)
+        run_chars.clear()
+        sbb = font.getbbox(segment)
+        runs.append((run_start, segment, sbb))
+        cursor = run_start + float(font.getlength(segment))
+
     for ch in text:
         if _is_emoji(ch):
+            flush_run()
             emoji, content_w = _emoji_image(f"{ord(ch):x}", emoji_size)
             emoji_y = round(ref_mid - _icon_ink_mid(emoji))
             emojis.append((round(cursor), emoji_y, emoji))
             cursor += content_w + 1
+            run_start = cursor
         else:
-            gbb = bboxes[ch]
-            glyphs.append((cursor, ch, gbb))
-            cursor += (gbb[2] - gbb[0]) if gbb else 0
+            if not run_chars:
+                run_start = cursor
+            run_chars.append(ch)
+    flush_run()
 
-    if shadow and glyphs:
+    if shadow and runs:
         shadow_ink = (
-            min(gx + gbb[0] for gx, _, gbb in glyphs),
-            min(y + gbb[1] for gx, _, gbb in glyphs),
-            max(gx + gbb[2] for gx, _, gbb in glyphs),
-            max(y + gbb[3] for gx, _, gbb in glyphs),
+            min(rx + sbb[0] for rx, _, sbb in runs),
+            min(y + sbb[1] for rx, _, sbb in runs),
+            max(rx + sbb[2] for rx, _, sbb in runs),
+            max(y + sbb[3] for rx, _, sbb in runs),
         )
 
-        def paint_glyphs(d: ImageDraw.ImageDraw, ox: int, oy: int) -> None:
-            for gx, ch, _ in glyphs:
-                d.text((gx - ox, y - oy), ch, font=font, fill=_SHADOW_ALPHA)
+        def paint_runs(d: ImageDraw.ImageDraw, ox: int, oy: int) -> None:
+            for rx, segment, _ in runs:
+                d.text((rx - ox, y - oy), segment, font=font, fill=_SHADOW_ALPHA)
 
-        _text_shadow(canvas, shadow_ink, paint_glyphs)
+        _text_shadow(canvas, shadow_ink, paint_runs)
 
     for ex, ey, emoji in emojis:
         canvas.paste(emoji, (ex, ey), emoji)
-    for gx, ch, _ in glyphs:
-        draw.text((round(gx), y), ch, fill=fill, font=font)
+    for rx, segment, _ in runs:
+        draw.text((round(rx), y), segment, fill=fill, font=font)
 
 
 _bbox_cache: OrderedDict[tuple[Any, str], tuple[Any, ...]] = OrderedDict()
@@ -1603,10 +1752,17 @@ def shutdown_renderer() -> None:
     for task in _emoji_inflight.values():
         task.cancel()
     _emoji_inflight.clear()
+    for b23_task in _b23_inflight.values():
+        b23_task.cancel()
+    _b23_inflight.clear()
     _emoji_disk_present.clear()
     with _cache_lock:
         _b23_cache.clear()
         _avatar_bytes_cache.clear()
+        for _, img in _avatar_img_cache.values():
+            with contextlib.suppress(Exception):
+                img.close()
+        _avatar_img_cache.clear()
         _emoji_missing_until.clear()
     with _render_executor_lock:
         executor = _render_executor
@@ -1646,10 +1802,7 @@ def _b23_cache_put(url: str, value: str | None) -> None:
             _b23_cache.popitem(last=False)
 
 
-async def resolve_b23_bv(url: str) -> str | None:
-    cached, cached_value = _b23_cache_get(url)
-    if cached:
-        return cached_value
+async def _resolve_b23_bv_uncached(url: str) -> str | None:
     session = await _get_session()
     current = url
     headers = {"User-Agent": "Mozilla/5.0 (compatible; HypeRBot/1.0)"}
@@ -1681,6 +1834,20 @@ async def resolve_b23_bv(url: str) -> str | None:
     return result
 
 
+async def resolve_b23_bv(url: str) -> str | None:
+    cached, cached_value = _b23_cache_get(url)
+    if cached:
+        return cached_value
+    task = _b23_inflight.get(url)
+    if task is None:
+        task = asyncio.create_task(_resolve_b23_bv_uncached(url))
+        _b23_inflight[url] = task
+        task.add_done_callback(
+            lambda done, key=url: _b23_inflight.pop(key, None) if _b23_inflight.get(key) is done else None
+        )
+    return await asyncio.shield(task)
+
+
 async def fetch_bytes(url: str, *, max_bytes: int = 20 * 1024 * 1024) -> bytes:
     session = await _get_session()
     async with session.get(url) as response:
@@ -1710,15 +1877,25 @@ async def fetch_json(url: str) -> dict[str, Any]:
         return await response.json()
 
 
-def _decode_image(raw: bytes) -> Image.Image:
-    with Image.open(BytesIO(raw)) as image:
+def _decode_image(raw: bytes, *, draft_size: tuple[int, int] | None = None) -> Image.Image:
+    image = Image.open(BytesIO(raw))
+    try:
+        if draft_size is not None and image.format == "JPEG" and image.width > draft_size[0]:
+            image.draft("RGB", draft_size)
         image.load()
-        return image.copy()
+        if image.mode in ("RGB", "RGBA"):
+            return image
+        converted = image.convert("RGB")
+        image.close()
+        return converted
+    except Exception:
+        image.close()
+        raise
 
 
 async def open_from_url(url: str) -> Image.Image:
     raw = await fetch_bytes(_normalize_bili_media_url(url))
-    return await asyncio.to_thread(_decode_image, raw)
+    return await asyncio.to_thread(_decode_image, raw, draft_size=(1920, 1080))
 
 
 async def _avatar_bytes(url: str) -> bytes:
@@ -1742,8 +1919,27 @@ async def _avatar_bytes(url: str) -> bytes:
 
 async def _open_avatar_from_url(url: str) -> Image.Image:
     normalized = _normalize_bili_media_url(url)
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _avatar_img_cache.get(normalized)
+        if cached is not None:
+            expires_at, img = cached
+            if now < expires_at:
+                _avatar_img_cache.move_to_end(normalized)
+                return img.copy()
+            _avatar_img_cache.pop(normalized, None)
+            with contextlib.suppress(Exception):
+                img.close()
     raw = await _avatar_bytes(normalized)
-    return await asyncio.to_thread(_decode_image, raw)
+    decoded = await asyncio.to_thread(_decode_image, raw)
+    with _cache_lock:
+        _avatar_img_cache[normalized] = (time.monotonic() + _AVATAR_BYTES_TTL, decoded)
+        _avatar_img_cache.move_to_end(normalized)
+        while len(_avatar_img_cache) > _AVATAR_IMG_CACHE_LIMIT:
+            _, (_, evicted) = _avatar_img_cache.popitem(last=False)
+            with contextlib.suppress(Exception):
+                evicted.close()
+        return decoded.copy()
 
 
 async def video_info(bv: str) -> tuple[dict[str, Any], bool]:
@@ -1806,7 +2002,7 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
     if bot_mask is not None:
         canvas.paste(pal["bg"], (0, bot_start, w, h), bot_mask)
 
-    draw = ImageDraw.Draw(canvas, "RGBA")
+    draw = ImageDraw.Draw(canvas)
     glow_scale = _clamp_f(h / 1000.0, 0.55, 1.35)
 
     pad_x = _scale(h, 0.044)
