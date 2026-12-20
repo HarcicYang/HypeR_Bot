@@ -1,5 +1,8 @@
 import asyncio
+import colorsys
 import contextlib
+import datetime
+import math
 import os
 import platform
 import re
@@ -14,19 +17,49 @@ from typing import Any, cast
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
 _Font = ImageFont.ImageFont | ImageFont.FreeTypeFont
+
+
+def _pick_existing_font(candidates: tuple[str, ...], fallback: str) -> str:
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return fallback
+
 
 if platform.system() == "Windows":
     _WIN_FONT_DIR = os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts")
     FONT_BOLD = os.path.join(_WIN_FONT_DIR, "msyhbd.ttc")
     FONT_REGULAR = os.path.join(_WIN_FONT_DIR, "msyh.ttc")
     FONT_MEDIUM = os.path.join(_WIN_FONT_DIR, "msyh.ttc")
+    FONT_MONO = _pick_existing_font(
+        (
+            os.path.join(_WIN_FONT_DIR, "CascadiaMono.ttf"),
+            os.path.join(_WIN_FONT_DIR, "consola.ttf"),
+        ),
+        FONT_MEDIUM,
+    )
 else:
     FONT_BOLD = "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"
     FONT_REGULAR = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
     FONT_MEDIUM = "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc"
+    FONT_MONO = _pick_existing_font(
+        (
+            "/usr/share/fonts/TTF/JetBrainsMono-Medium.ttf",
+            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+            "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        ),
+        FONT_MEDIUM,
+    )
+
+_BILI_PINK = (251, 114, 153)
+_BILI_COIN_GOLD = (255, 214, 102)
+_BILI_FAV_BLUE = (120, 214, 255)
+_NO_LINE_START_PUNCT = frozenset("、，。：；！？）》】」』.,:;!?)]}")
+_OPTICAL_HANG_OPENERS = frozenset("【《（「『")
 
 _TWEMOJI_DIR = os.path.join(os.path.dirname(__file__), "..", "assets", "twemoji")
 _TWEMOJI_CDN = "https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/svg"
@@ -50,10 +83,19 @@ _BASE_ICON_CACHE_LIMIT = 4
 _GRADIENT_MASK_CACHE_LIMIT = 6
 _AVATAR_MASK_CACHE_LIMIT = 16
 _BAR_MASK_CACHE_LIMIT = 16
+_ROUNDED_MASK_CACHE_LIMIT = 32
+_GLOW_MASK_CACHE_LIMIT = 32
+_TONAL_GRAD_CACHE_LIMIT = 8
+_TV_ICON_CACHE_LIMIT = 16
 _base_icons: dict[str, Image.Image] = {}
 _gradient_mask_cache: OrderedDict[tuple[int, int], tuple[int, Image.Image | None]] = OrderedDict()
 _avatar_mask_cache: OrderedDict[int, Image.Image] = OrderedDict()
 _bar_mask_cache: OrderedDict[tuple[int, int], Image.Image] = OrderedDict()
+_rounded_mask_cache: OrderedDict[tuple[int, int, int], Image.Image] = OrderedDict()
+_glow_mask_cache: OrderedDict[tuple[int, int, int, int, int], tuple[int, Image.Image]] = OrderedDict()
+_tonal_top_grad_cache: OrderedDict[tuple[int, int], Image.Image] = OrderedDict()
+_tonal_bot_grad_cache: OrderedDict[tuple[int, int], tuple[int, Image.Image | None]] = OrderedDict()
+_tv_icon_cache: OrderedDict[int, Image.Image] = OrderedDict()
 _emoji_missing_until: OrderedDict[str, float] = OrderedDict()
 _emoji_inflight: dict[str, asyncio.Task[None]] = {}
 _emoji_disk_present: set[str] = set()
@@ -231,6 +273,7 @@ def _svg_def_to_image(defn: dict[str, Any], size: int) -> Image.Image:
                     mask = Image.new("L", (size, size), 0)
                     ImageDraw.Draw(mask).polygon(inner, fill=255)
                     img = ImageChops.subtract(img, mask)
+                    draw = ImageDraw.Draw(img)
                 else:
                     draw.polygon(inner, fill=255)
         else:
@@ -269,6 +312,45 @@ def _scaled_icon(name: str, size: int) -> Image.Image:
         while len(_icon_cache) > _ICON_CACHE_LIMIT:
             _icon_cache.popitem(last=False)
     return icon
+
+
+def _tv_icon(size: int) -> Image.Image:
+    """高分辨率抗锯齿 B站小电视单通道 L 蒙版。"""
+    with _cache_lock:
+        cached = _tv_icon_cache.get(size)
+        if cached is not None:
+            _tv_icon_cache.move_to_end(size)
+            return cached
+    ss = 4
+    s = size * ss
+    mask = Image.new("L", (s, s), 0)
+    draw = ImageDraw.Draw(mask)
+    stroke = max(ss, round(s * 0.095))
+    draw.line((round(s * 0.28), round(s * 0.13), round(s * 0.42), round(s * 0.28)), fill=255, width=stroke)
+    draw.line((round(s * 0.72), round(s * 0.13), round(s * 0.58), round(s * 0.28)), fill=255, width=stroke)
+    draw.rounded_rectangle(
+        (round(s * 0.10), round(s * 0.27), round(s * 0.90), round(s * 0.86)),
+        radius=round(s * 0.16),
+        outline=255,
+        width=stroke,
+    )
+    draw.line((round(s * 0.30), round(s * 0.56), round(s * 0.41), round(s * 0.49)), fill=255, width=stroke)
+    draw.line((round(s * 0.70), round(s * 0.56), round(s * 0.59), round(s * 0.49)), fill=255, width=stroke)
+    icon = mask.resize((size, size), Image.Resampling.LANCZOS)
+    with _cache_lock:
+        _tv_icon_cache[size] = icon
+        _tv_icon_cache.move_to_end(size)
+        while len(_tv_icon_cache) > _TV_ICON_CACHE_LIMIT:
+            _tv_icon_cache.popitem(last=False)
+    return icon
+
+
+def _icon_ink_mid(mask: Image.Image) -> float:
+    """返回图标实际非零墨迹的垂直中心，用于与字形中线像素级对齐。"""
+    bb = mask.getbbox()
+    if bb is None:
+        return mask.height / 2.0
+    return (bb[1] + bb[3]) / 2.0
 
 
 # -- emoji rendering --
@@ -649,12 +731,493 @@ def _wrap_text(text: str, font: _Font, max_width: float, max_lines: int | None =
 
 
 def _fmt_num(n: int) -> str:
-    if n < 1000:
-        return str(n)
-    units = ["", "k", "M", "B"]
-    magnitude = min(len(units) - 1, (len(str(n)) - 1) // 3)
-    val = n / (1000.0**magnitude)
-    return f"{int(val)}{units[magnitude]}" if val == int(val) else f"{val:.1f}{units[magnitude]}"
+    if n < 0:
+        return "-"
+    if n >= 100_000_000:
+        return f"{n / 100_000_000:.1f}亿"
+    if n >= 10_000:
+        return f"{n / 10_000:.1f}万"
+    return f"{n:,}"
+
+
+def _fmt_duration(seconds: Any) -> str:
+    try:
+        sec = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if sec <= 0:
+        return ""
+    minutes, rem = divmod(sec, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{rem:02d}"
+    return f"{minutes:02d}:{rem:02d}"
+
+
+def _fmt_date(pubdate: Any) -> str:
+    try:
+        ts = int(pubdate)
+    except (TypeError, ValueError):
+        return ""
+    if ts <= 0:
+        return ""
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    return datetime.datetime.fromtimestamp(ts, tz=tz).strftime("%Y-%m-%d")
+
+
+def _video_zone(info: dict[str, Any]) -> str:
+    for key in ("tname_v2", "tname"):
+        value = str(info.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _clean_desc(desc: Any) -> str:
+    text = " ".join(str(desc or "").replace("\r\n", "\n").replace("\n", " ").split())
+    if text in ("", "-"):
+        return ""
+    return text
+
+
+# -- OKLCH Tonal Borderless palette & surfaces --
+
+
+def _clamp_f(value: float, lo: float, hi: float) -> float:
+    return min(hi, max(lo, value))
+
+
+def _srgb_to_linear(channel: float) -> float:
+    v = channel / 255.0
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def _linear_to_srgb(value: float) -> float:
+    return 12.92 * value if value <= 0.0031308 else 1.055 * (value ** (1.0 / 2.4)) - 0.055
+
+
+def _cbrt(x: float) -> float:
+    return math.copysign(abs(x) ** (1.0 / 3.0), x)
+
+
+def _rgb_to_oklch(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+    r = _srgb_to_linear(rgb[0])
+    g = _srgb_to_linear(rgb[1])
+    b = _srgb_to_linear(rgb[2])
+    l_ = _cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    m_ = _cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    s_ = _cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    lightness = 0.2104542553 * l_ + 0.793617785 * m_ - 0.0040720468 * s_
+    a_axis = 1.9779984951 * l_ - 2.428592205 * m_ + 0.4505937099 * s_
+    b_axis = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.808675766 * s_
+    hue = math.degrees(math.atan2(b_axis, a_axis))
+    if hue < 0:
+        hue += 360.0
+    return lightness, math.hypot(a_axis, b_axis), hue
+
+
+def _oklch_to_linear(lightness: float, chroma: float, hue: float) -> tuple[float, float, float]:
+    rad = math.radians(hue)
+    a_axis = chroma * math.cos(rad)
+    b_axis = chroma * math.sin(rad)
+    l_ = lightness + 0.3963377774 * a_axis + 0.2158037573 * b_axis
+    m_ = lightness - 0.1055613458 * a_axis - 0.0638541728 * b_axis
+    s_ = lightness - 0.0894841775 * a_axis - 1.291485548 * b_axis
+    l3, m3, s3 = l_**3, m_**3, s_**3
+    return (
+        4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3,
+        -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3,
+        -0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3,
+    )
+
+
+def _oklch_to_rgb(lightness: float, chroma: float, hue: float) -> tuple[int, int, int]:
+    def in_gamut(channels: tuple[float, float, float]) -> bool:
+        return all(-0.0005 <= ch <= 1.0005 for ch in channels)
+
+    linear = _oklch_to_linear(lightness, chroma, hue)
+    if not in_gamut(linear):
+        lo, hi = 0.0, chroma
+        for _ in range(20):
+            mid = (lo + hi) / 2.0
+            if in_gamut(_oklch_to_linear(lightness, mid, hue)):
+                lo = mid
+            else:
+                hi = mid
+        linear = _oklch_to_linear(lightness, lo, hue)
+    return (
+        round(_clamp_f(_linear_to_srgb(_clamp_f(linear[0], 0.0, 1.0)) * 255.0, 0.0, 255.0)),
+        round(_clamp_f(_linear_to_srgb(_clamp_f(linear[1], 0.0, 1.0)) * 255.0, 0.0, 255.0)),
+        round(_clamp_f(_linear_to_srgb(_clamp_f(linear[2], 0.0, 1.0)) * 255.0, 0.0, 255.0)),
+    )
+
+
+def _extract_cover_seed(cover: Image.Image) -> tuple[int, int, int]:
+    small = cover.resize((48, 27), Image.Resampling.BILINEAR)
+    if small.mode != "RGB":
+        small = small.convert("RGB")
+    raw = small.tobytes()
+    buckets: dict[int, list[tuple[int, int, int, float]]] = {}
+    for idx in range(0, len(raw), 3):
+        r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+        hue, sat, val = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+        if sat > 0.16 and 0.14 < val < 0.90:
+            bucket = int(hue * 24) % 24
+            buckets.setdefault(bucket, []).append((r, g, b, sat))
+    if not buckets:
+        return (25, 73, 133)
+
+    def _bucket_score(pts: list[tuple[int, int, int, float]]) -> float:
+        return len(pts) * (sum(p[3] for p in pts) / len(pts)) ** 0.5
+
+    best = max(buckets.values(), key=_bucket_score)
+    count = len(best)
+    return (
+        round(sum(p[0] for p in best) / count),
+        round(sum(p[1] for p in best) / count),
+        round(sum(p[2] for p in best) / count),
+    )
+
+
+def _make_tonal_palette(cover: Image.Image) -> dict[str, tuple[int, int, int]]:
+    """基于封面种子色生成 Tonal Borderless 深色 OKLCH 色板。"""
+    seed_l, chroma, hue = _rgb_to_oklch(_extract_cover_seed(cover))
+    primary_chroma = _clamp_f(chroma, 0.02, 0.16)
+
+    def limited(factor: float, cap: float) -> float:
+        return min(chroma * factor, cap)
+
+    def ok(lightness: float, ch: float) -> tuple[int, int, int]:
+        return _oklch_to_rgb(lightness, ch, hue)
+
+    accent_l = _clamp_f(seed_l, 0.64, 0.80)
+    return {
+        "bg": ok(0.16, limited(0.12, 0.014)),
+        "surface1": ok(0.20, limited(0.16, 0.018)),
+        "surface2": ok(0.24, limited(0.20, 0.022)),
+        "on": ok(0.95, limited(0.04, 0.008)),
+        "on2": ok(0.80, limited(0.12, 0.020)),
+        "on3": ok(0.64, limited(0.12, 0.022)),
+        "primary": ok(0.80, primary_chroma * 0.85),
+        "primary_container": ok(0.38, primary_chroma * 0.80),
+        "on_primary_container": ok(0.93, primary_chroma * 0.30),
+        "accent": ok(accent_l, max(chroma, 0.08)),
+    }
+
+
+def _smoothstep_ramp(height: int, stops: tuple[tuple[float, float], ...]) -> Image.Image:
+    ramp = Image.new("L", (1, height), 0)
+    values: list[int] = []
+    denom = max(1, height - 1)
+    for y in range(height):
+        t = y / denom
+        alpha = stops[-1][1]
+        for i in range(len(stops) - 1):
+            t0, a0 = stops[i]
+            t1, a1 = stops[i + 1]
+            if t0 <= t <= t1:
+                u = (t - t0) / max(1e-6, t1 - t0)
+                u = u * u * (3.0 - 2.0 * u)
+                alpha = a0 + (a1 - a0) * u
+                break
+        values.append(max(0, min(255, round(alpha * 255))))
+    ramp.putdata(values)
+    return ramp
+
+
+def _tonal_top_grad_mask(w: int, top_h: int) -> Image.Image:
+    key = (w, top_h)
+    with _cache_lock:
+        cached = _tonal_top_grad_cache.get(key)
+        if cached is not None:
+            _tonal_top_grad_cache.move_to_end(key)
+            return cached
+    ramp = _smoothstep_ramp(max(2, top_h), ((0.0, 0.56), (1.0, 0.0)))
+    mask = ramp.resize((w, max(2, top_h)), Image.Resampling.BILINEAR)
+    with _cache_lock:
+        _tonal_top_grad_cache[key] = mask
+        _tonal_top_grad_cache.move_to_end(key)
+        while len(_tonal_top_grad_cache) > _TONAL_GRAD_CACHE_LIMIT:
+            _tonal_top_grad_cache.popitem(last=False)
+    return mask
+
+
+def _tonal_bot_grad_mask(w: int, h: int) -> tuple[int, Image.Image | None]:
+    key = (w, h)
+    with _cache_lock:
+        cached = _tonal_bot_grad_cache.get(key)
+        if cached is not None:
+            _tonal_bot_grad_cache.move_to_end(key)
+            return cached
+    start = int(h * 0.42)
+    grad_h = h - start
+    if grad_h <= 1:
+        result: tuple[int, Image.Image | None] = (start, None)
+    else:
+        # 归一化到 [0.42, 1.0] 区间内的平滑四段曲线
+        ramp = _smoothstep_ramp(grad_h, ((0.0, 0.0), (0.38, 0.50), (0.69, 0.88), (1.0, 0.96)))
+        result = (start, ramp.resize((w, grad_h), Image.Resampling.BILINEAR))
+    with _cache_lock:
+        _tonal_bot_grad_cache[key] = result
+        _tonal_bot_grad_cache.move_to_end(key)
+        while len(_tonal_bot_grad_cache) > _TONAL_GRAD_CACHE_LIMIT:
+            _tonal_bot_grad_cache.popitem(last=False)
+    return result
+
+
+def _rounded_mask(w: int, h: int, radius: int) -> Image.Image:
+    r = max(0, min(radius, w // 2, h // 2))
+    key = (w, h, r)
+    with _cache_lock:
+        cached = _rounded_mask_cache.get(key)
+        if cached is not None:
+            _rounded_mask_cache.move_to_end(key)
+            return cached
+    ss = 2
+    hi = Image.new("L", (w * ss, h * ss), 0)
+    ImageDraw.Draw(hi).rounded_rectangle((0, 0, w * ss - 1, h * ss - 1), radius=r * ss, fill=255)
+    mask = hi.resize((w, h), Image.Resampling.LANCZOS)
+    with _cache_lock:
+        _rounded_mask_cache[key] = mask
+        _rounded_mask_cache.move_to_end(key)
+        while len(_rounded_mask_cache) > _ROUNDED_MASK_CACHE_LIMIT:
+            _rounded_mask_cache.popitem(last=False)
+    return mask
+
+
+def _glow_mask(w: int, h: int, radius: int, tight_blur: int, ambient_blur: int) -> tuple[int, Image.Image]:
+    """生成 Tonal Borderless 双层同色弥散外发光的单通道 L 蒙版（半分辨率大模糊提速）。"""
+    r = max(0, min(radius, w // 2, h // 2))
+    key = (w, h, r, tight_blur, ambient_blur)
+    with _cache_lock:
+        cached = _glow_mask_cache.get(key)
+        if cached is not None:
+            _glow_mask_cache.move_to_end(key)
+            return cached
+    pad = max(12, ambient_blur * 2)
+    tw, th = w + pad * 2, h + pad * 2
+    base = _rounded_mask(w, h, r)
+
+    # 1. 内层紧密光晕 (0 0 8px 2px @ ~54%)
+    tight = Image.new("L", (tw, th), 0)
+    tight.paste(base.point(lambda p: (p * 138) // 255), (pad, pad))
+    tight = tight.filter(ImageFilter.GaussianBlur(max(1, tight_blur)))
+
+    # 2. 外层弥散光晕 (0 0 28px 8px @ ~28%)，先降采样 2x 模糊再上采样以降低耗时
+    sw, sh = max(2, tw // 2), max(2, th // 2)
+    amb_small = Image.new("L", (sw, sh), 0)
+    base_small = base.resize((max(1, w // 2), max(1, h // 2)), Image.Resampling.BILINEAR)
+    amb_small.paste(base_small.point(lambda p: (p * 74) // 255), (pad // 2, pad // 2))
+    amb_small = amb_small.filter(ImageFilter.GaussianBlur(max(1, ambient_blur // 2)))
+    ambient = amb_small.resize((tw, th), Image.Resampling.BILINEAR)
+
+    combined = ImageChops.lighter(tight, ambient)
+    result = (pad, combined)
+    with _cache_lock:
+        _glow_mask_cache[key] = result
+        _glow_mask_cache.move_to_end(key)
+        while len(_glow_mask_cache) > _GLOW_MASK_CACHE_LIMIT:
+            _glow_mask_cache.popitem(last=False)
+    return result
+
+
+def _paste_tonal_surface(
+    canvas: Image.Image,
+    box: tuple[int, int, int, int],
+    radius: int,
+    fill_rgb: tuple[int, int, int],
+    *,
+    fill_alpha: float = 0.78,
+    blur_radius: int = 8,
+    glow_scale: float = 1.0,
+) -> None:
+    """在 RGB 画布上原地合成无边框同色弥散表面（零硬描边 + 局部轻模糊 + 双层同色发光）。"""
+    x0, y0, x1, y1 = box
+    w, h = x1 - x0, y1 - y0
+    if w <= 0 or h <= 0:
+        return
+
+    if glow_scale > 0:
+        tight_b = max(2, round(6 * glow_scale))
+        amb_b = max(6, round(18 * glow_scale))
+        pad, gmask = _glow_mask(w, h, radius, tight_b, amb_b)
+        gx0, gy0 = x0 - pad, y0 - pad
+        gx1, gy1 = gx0 + gmask.width, gy0 + gmask.height
+        cx0, cy0 = max(0, gx0), max(0, gy0)
+        cx1, cy1 = min(canvas.width, gx1), min(canvas.height, gy1)
+        if cx1 > cx0 and cy1 > cy0:
+            cropped = gmask.crop((cx0 - gx0, cy0 - gy0, cx1 - gx0, cy1 - gy0))
+            canvas.paste(fill_rgb, (cx0, cy0), cropped)
+
+    cx0, cy0 = max(0, x0), max(0, y0)
+    cx1, cy1 = min(canvas.width, x1), min(canvas.height, y1)
+    if cx1 <= cx0 or cy1 <= cy0:
+        return
+    region = canvas.crop((cx0, cy0, cx1, cy1))
+    rw, rh = region.size
+    if blur_radius > 0 and rw >= 4 and rh >= 4:
+        small = region.resize((max(2, rw // 2), max(2, rh // 2)), Image.Resampling.BILINEAR)
+        small = small.filter(ImageFilter.GaussianBlur(max(1.0, blur_radius / 2.0)))
+        region = small.resize((rw, rh), Image.Resampling.BILINEAR)
+    region = ImageEnhance.Color(region).enhance(1.06)
+    solid = Image.new("RGB", (rw, rh), fill_rgb)
+    blended = Image.blend(region, solid, _clamp_f(fill_alpha, 0.0, 1.0))
+    mask = _rounded_mask(w, h, radius)
+    if (cx0, cy0, cx1, cy1) != (x0, y0, x1, y1):
+        mask = mask.crop((cx0 - x0, cy0 - y0, cx1 - x0, cy1 - y0))
+    canvas.paste(blended, (cx0, cy0), mask)
+
+
+def _paste_glowing_bar(
+    canvas: Image.Image,
+    xy: tuple[int, int],
+    w: int,
+    h: int,
+    color: tuple[int, int, int],
+) -> None:
+    if w <= 0 or h <= 0:
+        return
+    x, y = xy
+    radius = max(1, min(w, h) // 2)
+    mask = _rounded_mask(w, h, radius)
+    pad = max(8, w * 3)
+    glow = Image.new("L", (w + pad * 2, h + pad * 2), 0)
+    glow.paste(mask.point(lambda p: (p * 125) // 255), (pad, pad))
+    glow = glow.filter(ImageFilter.GaussianBlur(max(2, pad // 2)))
+    gx0, gy0 = x - pad, y - pad
+    cx0, cy0 = max(0, gx0), max(0, gy0)
+    cx1, cy1 = min(canvas.width, gx0 + glow.width), min(canvas.height, gy0 + glow.height)
+    if cx1 > cx0 and cy1 > cy0:
+        canvas.paste(color, (cx0, cy0), glow.crop((cx0 - gx0, cy0 - gy0, cx1 - gx0, cy1 - gy0)))
+    canvas.paste(color, (x, y), mask)
+
+
+def _paste_avatar_halo(
+    canvas: Image.Image,
+    xy: tuple[int, int],
+    size: int,
+    halo_rgb: tuple[int, int, int],
+) -> None:
+    x, y = xy
+    ring_size = size + 6
+    pad = max(10, round(size * 0.25))
+    halo = Image.new("L", (ring_size + pad * 2, ring_size + pad * 2), 0)
+    ring_mask = _rounded_mask(ring_size, ring_size, ring_size // 2)
+    halo.paste(ring_mask.point(lambda p: (p * 115) // 255), (pad, pad))
+    halo = halo.filter(ImageFilter.GaussianBlur(max(3, round(size * 0.12))))
+    gx0, gy0 = x - 3 - pad, y - 3 - pad
+    cx0, cy0 = max(0, gx0), max(0, gy0)
+    cx1, cy1 = min(canvas.width, gx0 + halo.width), min(canvas.height, gy0 + halo.height)
+    if cx1 > cx0 and cy1 > cy0:
+        canvas.paste(halo_rgb, (cx0, cy0), halo.crop((cx0 - gx0, cy0 - gy0, cx1 - gx0, cy1 - gy0)))
+
+
+def _optical_x(x: float, text: str, font: _Font) -> float:
+    """对行首全角开括号（如【《（「）做视觉悬挂对齐，避免左侧显缩进。"""
+    if text and text[0] in _OPTICAL_HANG_OPENERS:
+        bb = font.getbbox(text[0])
+        return x - bb[0] * 0.78
+    return x
+
+
+def _wrap_mixed_ellipsis(
+    text: str,
+    font: _Font,
+    max_width: float,
+    emoji_size: int,
+    max_lines: int,
+) -> list[str]:
+    """中英混排自动折行：带避头点禁则与超出省略号。"""
+    clean = " ".join(text.replace("\r\n", "\n").replace("\n", " ").split())
+    if not clean or max_lines <= 0:
+        return []
+    raw_lines = _wrap_text_mixed(clean, font, max_width, emoji_size, max_lines=max_lines + 2)
+    fixed: list[str] = []
+    for line in raw_lines:
+        if fixed and line and line[0] in _NO_LINE_START_PUNCT:
+            fixed[-1] = fixed[-1] + line[0]
+            rest = line[1:].lstrip()
+            if rest:
+                fixed.append(rest)
+        else:
+            fixed.append(line)
+    if len(fixed) <= max_lines:
+        return fixed
+    kept = fixed[:max_lines]
+    last = kept[-1].rstrip()
+    ellipsis = "…"
+    while last and _mixed_width(last + ellipsis, font, emoji_size) > max_width:
+        last = last[:-1].rstrip()
+    kept[-1] = (last + ellipsis) if last else ellipsis
+    return kept
+
+
+def _truncate_mixed(text: str, font: _Font, max_width: float, emoji_size: int) -> str:
+    if not text or max_width <= 0:
+        return ""
+    if _mixed_width(text, font, emoji_size) <= max_width:
+        return text
+    ellipsis = "…"
+    trimmed = text.rstrip()
+    while trimmed and _mixed_width(trimmed + ellipsis, font, emoji_size) > max_width:
+        trimmed = trimmed[:-1].rstrip()
+    return (trimmed + ellipsis) if trimmed else ellipsis
+
+
+def _ref_ink_mid(font: _Font, sample: str) -> float:
+    bb = font.getbbox(sample)
+    return (bb[1] + bb[3]) / 2.0
+
+
+def _ref_ink_height(font: _Font, sample: str) -> float:
+    bb = font.getbbox(sample)
+    return float(bb[3] - bb[1])
+
+
+def _draw_tonal_pill(
+    canvas: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[int, int],
+    text: str,
+    font: _Font,
+    *,
+    fill_rgb: tuple[int, int, int],
+    fg_rgb: tuple[int, int, int],
+    fill_alpha: float,
+    pad_x: int,
+    pad_y: int,
+    ref_sample: str,
+    icon_mask: Image.Image | None = None,
+    icon_rgb: tuple[int, int, int] | None = None,
+    icon_gap: int = 0,
+    icon_y_bias: float = 0.0,
+    glow_scale: float = 1.0,
+) -> tuple[int, int]:
+    """绘制像素级视觉居中的无边框胶囊（图标墨迹中线与字形参考中线严格对齐）。"""
+    x, y = xy
+    text_w = font.getlength(text)
+    ref_h = _ref_ink_height(font, ref_sample)
+    icon_w = (icon_mask.width + icon_gap) if icon_mask is not None else 0
+    pill_w = round(pad_x * 2 + icon_w + text_w)
+    pill_h = round(pad_y * 2 + max(ref_h, float(icon_mask.height if icon_mask is not None else 0)))
+    _paste_tonal_surface(
+        canvas,
+        (x, y, x + pill_w, y + pill_h),
+        radius=pill_h // 2,
+        fill_rgb=fill_rgb,
+        fill_alpha=fill_alpha,
+        blur_radius=8,
+        glow_scale=glow_scale,
+    )
+    mid_y = y + pill_h / 2.0
+    cursor_x = float(x + pad_x)
+    if icon_mask is not None and icon_rgb is not None:
+        icon_y = round(mid_y - _icon_ink_mid(icon_mask) + icon_y_bias)
+        canvas.paste(icon_rgb, (round(cursor_x), icon_y), icon_mask)
+        cursor_x += icon_mask.width + icon_gap
+    text_y = round(mid_y - _ref_ink_mid(font, ref_sample))
+    draw.text((round(cursor_x), text_y), text, font=font, fill=fg_rgb)
+    return pill_w, pill_h
 
 
 def _gradient_ramp(grad_h: int) -> Image.Image:
@@ -816,19 +1379,18 @@ def _draw_mixed(
 
     canvas = draw._image
     x, y = xy
-    bb = font.getbbox(text) if text else font.getbbox("Ag")
-    text_top = bb[1]
-    text_h = bb[3] - bb[1]
-    emoji_y = y + text_top + (text_h - emoji_size) // 2
+    ref_bb = font.getbbox("测Ag")
+    ref_mid = y + (ref_bb[1] + ref_bb[3]) / 2.0
 
     glyphs: list[tuple[float, str, tuple[Any, ...]]] = []
-    emojis: list[tuple[int, Image.Image]] = []
+    emojis: list[tuple[int, int, Image.Image]] = []
     cursor = x
     bboxes = _cached_bboxes(font, [ch for ch in text if not _is_emoji(ch)])
     for ch in text:
         if _is_emoji(ch):
             emoji, content_w = _emoji_image(f"{ord(ch):x}", emoji_size)
-            emojis.append((round(cursor), emoji))
+            emoji_y = round(ref_mid - _icon_ink_mid(emoji))
+            emojis.append((round(cursor), emoji_y, emoji))
             cursor += content_w + 1
         else:
             gbb = bboxes[ch]
@@ -849,8 +1411,8 @@ def _draw_mixed(
 
         _text_shadow(canvas, shadow_ink, paint_glyphs)
 
-    for ex, emoji in emojis:
-        canvas.paste(emoji, (ex, round(emoji_y)), emoji)
+    for ex, ey, emoji in emojis:
+        canvas.paste(emoji, (ex, ey), emoji)
     for gx, ch, _ in glyphs:
         draw.text((round(gx), y), ch, fill=fill, font=font)
 
@@ -1185,6 +1747,7 @@ async def fetch_resources(data: dict[str, Any]) -> tuple[Image.Image, Image.Imag
         str(data.get("title") or "")[:256],
         str(owner.get("name") or "")[:128],
         str(data.get("desc") or "")[:512],
+        _video_zone(data)[:64],
     ]
     cover, avatar, _ = await asyncio.gather(
         open_from_url(str(data["pic"])),
@@ -1204,142 +1767,287 @@ def _render_canvas(info: dict[str, Any], cover: Image.Image, avatar: Image.Image
         canvas = cover.copy() if cover.mode == "RGB" else cover.convert("RGB")
 
     w, h = canvas.size
-    grad_start, grad_alpha = _gradient_mask(w, h)
-    if grad_alpha is not None:
-        canvas.paste((0, 0, 0), (0, grad_start, w, h), grad_alpha)
+    pal = _make_tonal_palette(canvas)
 
-    pad_x = _scale(h, 0.05)
-    pad_bottom = _scale(h, 0.04)
-    avatar_size = _scale(h, 0.12)
-
-    font_name = _load_font(FONT_BOLD, _scale(h, 0.07))
-    font_stat = _load_font(FONT_REGULAR, _scale(h, 0.034))
-    font_title = _load_font(FONT_BOLD, _scale(h, 0.09))
-    font_desc = _load_font(FONT_REGULAR, _scale(h, 0.028))
-
-    uploader = info.get("owner", {}).get("name", "")
-    title = info.get("title", "")
-    desc = info.get("desc", "")
-    stat = info.get("stat", {})
-    plays = _fmt_num(stat.get("view", 0))
-    likes = _fmt_num(stat.get("like", 0))
-    coins = _fmt_num(stat.get("coin", 0))
-    favs = _fmt_num(stat.get("favorite", 0))
+    # 顶部与底部 OKLCH 色调平滑暗幕（无生硬纯黑断层）
+    top_grad_h = max(2, _scale(h, 0.17))
+    canvas.paste(pal["bg"], (0, 0, w, top_grad_h), _tonal_top_grad_mask(w, top_grad_h))
+    bot_start, bot_mask = _tonal_bot_grad_mask(w, h)
+    if bot_mask is not None:
+        canvas.paste(pal["bg"], (0, bot_start, w, h), bot_mask)
 
     draw = ImageDraw.Draw(canvas, "RGBA")
+    glow_scale = _clamp_f(h / 1000.0, 0.55, 1.35)
 
-    icon_h = _scale(h, 0.034)
-    icon_gap = _scale(h, 0.008)
-    stat_gap = _scale(h, 0.04)
-    bar_pad_x = _scale(h, 0.04)
-    bar_pad_y = _scale(h, 0.016)
+    pad_x = _scale(h, 0.056)
+    pad_top = _scale(h, 0.042)
+    pad_bot = _scale(h, 0.048)
 
-    stat_values = [
-        ("views", plays),
-        ("likes", likes),
-        ("coins", coins),
-        ("favs", favs),
-    ]
-    stat_parts = [
-        (_scaled_icon(name, icon_h), value, draw.textbbox((0, 0), value, font=font_stat)) for name, value in stat_values
-    ]
-
-    item_widths: list[float] = []
-    for icon, _, value_bbox in stat_parts:
-        item_widths.append(icon.width + icon_gap + value_bbox[2])
-
-    bar_w = bar_pad_x * 2 + sum(item_widths) + stat_gap * (len(stat_parts) - 1)
-    bar_h = icon_h + bar_pad_y * 2
-    if bar_h < avatar_size // 3:
-        bar_h = avatar_size // 3
-    bar_h = round(bar_h)
-    bar_w = round(bar_w)
-
-    title_emoji_h = _scale(h, 0.09)
-    title_max_w = w - pad_x * 2 - w * 0.42
-    title_lines = _wrap_text_mixed(title, font_title, title_max_w, title_emoji_h, max_lines=2)
-
-    desemoji_h = _scale(h, 0.028)
-    desc_max_w = w * 0.38
-    desc_lines: list[str] = []
-    if desc:
-        desc_lines = _wrap_text_mixed(desc, font_desc, desc_max_w, desemoji_h, max_lines=3)
-    desc_metrics: list[tuple[str, float, int, bool]] = []
-    for line in desc_lines:
-        line_has_emoji = _has_emoji(line)
-        line_w = _mixed_width(line, font_desc, desemoji_h, has_emoji=line_has_emoji)
-        line_h = max(draw.textbbox((0, 0), line, font=font_desc)[3], desemoji_h) + 2
-        desc_metrics.append((line, line_w, line_h, line_has_emoji))
-    desc_h = sum(line_h for _, _, line_h, _ in desc_metrics)
-
-    gap = _scale(h, 0.025)
-    current_y = h - pad_bottom - desc_h
-
-    for line, line_w, line_h, line_has_emoji in desc_metrics:
-        _draw_mixed(
-            draw,
-            (w - pad_x - line_w, round(current_y)),
-            line,
-            fill=(255, 255, 255, 102),
-            font=font_desc,
-            emoji_size=desemoji_h,
-            has_emoji=line_has_emoji,
-        )
-        current_y += line_h
-
-    current_y -= gap
-    title_metrics = [
-        (
-            line,
-            max(draw.textbbox((0, 0), line, font=font_title)[3], title_emoji_h) + 4,
-            _has_emoji(line),
-        )
-        for line in title_lines
-    ]
-    title_start_y = current_y - sum(line_h for _, line_h, _ in title_metrics)
-    current_y = title_start_y
-    for line, line_h, line_has_emoji in title_metrics:
-        _draw_mixed(
-            draw,
-            (pad_x, round(current_y)),
-            line,
-            fill=(255, 255, 255),
-            font=font_title,
-            emoji_size=title_emoji_h,
-            has_emoji=line_has_emoji,
-        )
-        current_y += line_h
-
-    bar_y = title_start_y - gap - bar_h
-
-    canvas.paste((255, 255, 255), (pad_x, bar_y), _stat_bar_mask(bar_w, bar_h))
-
-    cursor_x = pad_x + bar_pad_x
-    for icon, val, bbox in stat_parts:
-        icon_y = bar_y + (bar_h - icon.height) // 2
-        canvas.paste((255, 255, 255), (round(cursor_x), icon_y), icon)
-        cursor_x += icon.width + icon_gap
-        val_h = bbox[3] - bbox[1]
-        val_y = bar_y + (bar_h - val_h) // 2 - bbox[1]
-        _draw_mixed(draw, (cursor_x, val_y), val, (255, 255, 255), font_stat, emoji_size=0, has_emoji=False)
-        cursor_x += bbox[2] + stat_gap
-
-    row1_y = bar_y - gap - avatar_size
-    _paste_circle_avatar(canvas, avatar, (pad_x, row1_y), avatar_size)
-
-    name_x = pad_x + avatar_size + _scale(h, 0.03)
-    name_bbox = draw.textbbox((0, 0), uploader or "Ag", font=font_name)
-    name_h = name_bbox[3] - name_bbox[1]
-    name_y = row1_y + (avatar_size - name_h) // 2 - name_bbox[1]
-    _draw_mixed(
+    # 1. 顶部左上胶囊：粉色小电视 + bilibili（可选单级分区名，无分区自动优雅降级）
+    zone = _video_zone(info)
+    left_pill_text = f"bilibili · {zone}" if zone else "bilibili"
+    font_top = _load_font(FONT_MEDIUM, _scale(h, 0.020))
+    tv_size = _scale(h, 0.023)
+    tv_mask = _tv_icon(tv_size)
+    # 小电视天线在上半部，视觉屏幕主体略偏下，轻微上提 0.04*size 与文字视觉中线完全平齐
+    _draw_tonal_pill(
+        canvas,
         draw,
-        (name_x, name_y),
-        uploader,
-        fill=(255, 255, 255),
-        font=font_name,
-        emoji_size=name_h,
-        has_emoji=_has_emoji(uploader),
+        (pad_x, pad_top),
+        left_pill_text,
+        font_top,
+        fill_rgb=pal["primary_container"],
+        fg_rgb=pal["on_primary_container"],
+        fill_alpha=0.72,
+        pad_x=_scale(h, 0.018),
+        pad_y=_scale(h, 0.010),
+        ref_sample="bilibili中0",
+        icon_mask=tv_mask,
+        icon_rgb=_BILI_PINK,
+        icon_gap=_scale(h, 0.009),
+        icon_y_bias=-tv_size * 0.045,
+        glow_scale=glow_scale,
     )
+
+    # 2. 顶部右上胶囊：等宽时长 · BV 号（全空时省略）
+    duration_text = _fmt_duration(info.get("duration"))
+    bvid_text = str(info.get("bvid") or "").strip()
+    right_parts = [part for part in (duration_text, bvid_text) if part]
+    if right_parts:
+        right_pill_text = " · ".join(right_parts)
+        font_mono_top = _load_font(FONT_MONO, _scale(h, 0.019))
+        r_pad_x = _scale(h, 0.018)
+        r_pad_y = _scale(h, 0.010)
+        est_rw = round(r_pad_x * 2 + font_mono_top.getlength(right_pill_text))
+        _draw_tonal_pill(
+            canvas,
+            draw,
+            (w - pad_x - est_rw, pad_top),
+            right_pill_text,
+            font_mono_top,
+            fill_rgb=pal["surface2"],
+            fg_rgb=pal["on2"],
+            fill_alpha=0.76,
+            pad_x=r_pad_x,
+            pad_y=r_pad_y,
+            ref_sample="0123456789:BV",
+            glow_scale=glow_scale * 0.95,
+        )
+
+    # 3. 底部信息布局：有简介时采用 59% / 36% 黄金双栏，无简介时左栏自动舒展全宽
+    desc_clean = _clean_desc(info.get("desc"))
+    usable_w = w - pad_x * 2
+    col_gap = _scale(h, 0.05)
+    if desc_clean and usable_w >= _scale(h, 0.9):
+        right_w = round(usable_w * 0.36)
+        left_w = usable_w - right_w - col_gap
+        right_x = w - pad_x - right_w
+    else:
+        right_w = 0
+        left_w = usable_w
+        right_x = w - pad_x
+
+    # 4. 底部统计数据胶囊（固定统一参考基线 + 图标墨迹中线严格对齐 + 方案 B 彩色语义图标）
+    stat = info.get("stat") or {}
+    font_stat = _load_font(FONT_MEDIUM, _scale(h, 0.022))
+    stat_icon_size = _scale(h, 0.022)
+    stat_icon_gap = _scale(h, 0.008)
+    stat_item_gap = _scale(h, 0.026)
+    stat_pad_x = _scale(h, 0.024)
+    stat_pill_h = _scale(h, 0.050)
+    stat_ref_mid = _ref_ink_mid(font_stat, "0123456789万亿kM")
+
+    stat_specs: list[tuple[str, str, tuple[int, int, int]]] = [
+        ("views", _fmt_num(int(stat.get("view", 0))), pal["on"]),
+        ("likes", _fmt_num(int(stat.get("like", 0))), _BILI_PINK),
+        ("coins", _fmt_num(int(stat.get("coin", 0))), _BILI_COIN_GOLD),
+        ("favs", _fmt_num(int(stat.get("favorite", 0))), _BILI_FAV_BLUE),
+    ]
+    stat_entries = [
+        (_scaled_icon(name, stat_icon_size), val, col, font_stat.getlength(val)) for name, val, col in stat_specs
+    ]
+    stat_content_w = sum(ic.width + stat_icon_gap + vw for ic, _, _, vw in stat_entries) + stat_item_gap * (
+        len(stat_entries) - 1
+    )
+    stat_pill_w = round(stat_pad_x * 2 + stat_content_w)
+
+    # 5. UP 主头像 + 名称 + 可选发布日期 + 统计胶囊动态防碰撞排布
+    owner = info.get("owner") or {}
+    uploader = str(owner.get("name") or "").strip()
+    pubdate_text = _fmt_date(info.get("pubdate"))
+
+    avatar_size = _scale(h, 0.056)
+    avatar_gap = _scale(h, 0.018)
+    up_stat_gap = _scale(h, 0.026)
+    font_up = _load_font(FONT_BOLD, _scale(h, 0.027))
+    font_date = _load_font(FONT_MONO, _scale(h, 0.017))
+    up_emoji_h = _scale(h, 0.027)
+
+    min_up_w = _scale(h, 0.14)
+    same_row_up_budget = left_w - avatar_size - avatar_gap - up_stat_gap - stat_pill_w
+    stack_stats = same_row_up_budget < min_up_w
+
+    meta_y = h - pad_bot - avatar_size
+    stat_pill_x = pad_x
+    if stack_stats:
+        up_max_w = max(1, left_w - avatar_size - avatar_gap)
+        stat_pill_y = meta_y - _scale(h, 0.018) - stat_pill_h
+        title_anchor_y = stat_pill_y
+    else:
+        up_max_w = same_row_up_budget
+        title_anchor_y = meta_y
+        stat_pill_y = meta_y + (avatar_size - stat_pill_h) // 2
+
+    uploader_shown = _truncate_mixed(uploader, font_up, up_max_w, up_emoji_h)
+    up_has_emoji = _has_emoji(uploader_shown)
+    up_w = _mixed_width(uploader_shown, font_up, up_emoji_h, has_emoji=up_has_emoji) if uploader_shown else 0.0
+    date_w = font_date.getlength(pubdate_text) if pubdate_text else 0.0
+    up_block_w = max(up_w, date_w)
+
+    if not stack_stats:
+        stat_pill_x = round(pad_x + avatar_size + avatar_gap + up_block_w + up_stat_gap)
+        max_pill_x = pad_x + left_w - stat_pill_w
+        if stat_pill_x > max_pill_x:
+            stat_pill_x = max_pill_x
+
+    # 头像（柔和同色光晕 + 圆形裁切）
+    _paste_avatar_halo(canvas, (pad_x, meta_y), avatar_size, pal["primary"])
+    _paste_circle_avatar(canvas, avatar, (pad_x, meta_y), avatar_size)
+
+    # UP 主名与发布日期按头像垂直中线精确居中
+    name_x = pad_x + avatar_size + avatar_gap
+    avatar_mid_y = meta_y + avatar_size / 2.0
+    up_ref_bb = font_up.getbbox("测Ag")
+    up_ink_h = up_ref_bb[3] - up_ref_bb[1]
+    if uploader_shown and pubdate_text:
+        date_ref_bb = font_date.getbbox("0123456789-")
+        date_ink_h = date_ref_bb[3] - date_ref_bb[1]
+        line_gap = _scale(h, 0.008)
+        total_h = up_ink_h + line_gap + date_ink_h
+        block_top = avatar_mid_y - total_h / 2.0
+        up_y = round(block_top - up_ref_bb[1])
+        date_y = round(block_top + up_ink_h + line_gap - date_ref_bb[1])
+        _draw_mixed(
+            draw,
+            (name_x, up_y),
+            uploader_shown,
+            fill=pal["on"],
+            font=font_up,
+            emoji_size=up_emoji_h,
+            shadow=False,
+            has_emoji=up_has_emoji,
+        )
+        draw.text((name_x, date_y), pubdate_text, fill=pal["on3"], font=font_date)
+    elif uploader_shown:
+        up_y = round(avatar_mid_y - (up_ref_bb[1] + up_ref_bb[3]) / 2.0)
+        _draw_mixed(
+            draw,
+            (name_x, up_y),
+            uploader_shown,
+            fill=pal["on"],
+            font=font_up,
+            emoji_size=up_emoji_h,
+            shadow=False,
+            has_emoji=up_has_emoji,
+        )
+    elif pubdate_text:
+        date_y = round(avatar_mid_y - _ref_ink_mid(font_date, "0123456789-"))
+        draw.text((name_x, date_y), pubdate_text, fill=pal["on3"], font=font_date)
+
+    # 绘制统计数据无边框胶囊 + 严格像素居中对齐的彩色图标与统一基线数字
+    _paste_tonal_surface(
+        canvas,
+        (stat_pill_x, stat_pill_y, stat_pill_x + stat_pill_w, stat_pill_y + stat_pill_h),
+        radius=stat_pill_h // 2,
+        fill_rgb=pal["surface2"],
+        fill_alpha=0.78,
+        blur_radius=8,
+        glow_scale=glow_scale * 0.95,
+    )
+    pill_mid_y = stat_pill_y + stat_pill_h / 2.0
+    stat_text_y = round(pill_mid_y - stat_ref_mid)
+    cursor_x = float(stat_pill_x + stat_pad_x)
+    for icon_mask, val, icon_rgb, val_w in stat_entries:
+        icon_y = round(pill_mid_y - _icon_ink_mid(icon_mask))
+        canvas.paste(icon_rgb, (round(cursor_x), icon_y), icon_mask)
+        cursor_x += icon_mask.width + stat_icon_gap
+        draw.text((round(cursor_x), stat_text_y), val, fill=pal["on"], font=font_stat)
+        cursor_x += val_w + stat_item_gap
+
+    # 6. 主标题（2 行 + 视觉悬挂对齐 + 避头点 + 柔和投影）
+    title = str(info.get("title") or "").strip()
+    font_title = _load_font(FONT_BOLD, _scale(h, 0.050))
+    title_emoji_h = _scale(h, 0.048)
+    title_lines = _wrap_mixed_ellipsis(title, font_title, left_w, title_emoji_h, max_lines=2)
+    title_step = _scale(h, 0.066)
+    title_gap = _scale(h, 0.026)
+    if title_lines:
+        title_ref_bb = font_title.getbbox("测Ag")
+        title_block_bottom = title_anchor_y - title_gap
+        first_line_y = title_block_bottom - (len(title_lines) - 1) * title_step - title_ref_bb[3]
+        for idx, line in enumerate(title_lines):
+            ly = round(first_line_y + idx * title_step)
+            lx = _optical_x(float(pad_x), line, font_title)
+            _draw_mixed(
+                draw,
+                (lx, ly),
+                line,
+                fill=pal["on"],
+                font=font_title,
+                emoji_size=title_emoji_h,
+                shadow=True,
+                has_emoji=_has_emoji(line),
+            )
+
+    # 7. 右下角 Tonal Borderless 简介卡 + 发光强调竖条（按首末行真实墨迹上下对齐）
+    if right_w > 0 and desc_clean:
+        font_desc = _load_font(FONT_REGULAR, _scale(h, 0.021))
+        desc_emoji_h = _scale(h, 0.021)
+        desc_pad_x = _scale(h, 0.018)
+        bar_w = max(3, _scale(h, 0.003))
+        bar_gap = _scale(h, 0.014)
+        desc_text_x = right_x + desc_pad_x + bar_w + bar_gap
+        desc_max_w = right_w - (desc_pad_x * 2 + bar_w + bar_gap)
+        desc_lines = _wrap_mixed_ellipsis(desc_clean, font_desc, desc_max_w, desc_emoji_h, max_lines=4)
+        if desc_lines:
+            desc_step = _scale(h, 0.033)
+            desc_ref_bb = font_desc.getbbox("测Ag")
+            desc_ink_h = desc_ref_bb[3] - desc_ref_bb[1]
+            text_span_h = (len(desc_lines) - 1) * desc_step + desc_ink_h
+            box_pad_y = _scale(h, 0.022)
+            box_h = round(text_span_h + box_pad_y * 2)
+            box_y1 = h - pad_bot
+            box_y0 = box_y1 - box_h
+            _paste_tonal_surface(
+                canvas,
+                (right_x, box_y0, right_x + right_w, box_y1),
+                radius=_scale(h, 0.016),
+                fill_rgb=pal["surface1"],
+                fill_alpha=0.78,
+                blur_radius=8,
+                glow_scale=glow_scale,
+            )
+            ink_top = box_y0 + box_pad_y
+            ink_bottom = round(ink_top + text_span_h)
+            _paste_glowing_bar(
+                canvas,
+                (right_x + desc_pad_x, ink_top),
+                bar_w,
+                max(bar_w, ink_bottom - ink_top),
+                pal["accent"],
+            )
+            first_desc_y = ink_top - desc_ref_bb[1]
+            for idx, line in enumerate(desc_lines):
+                _draw_mixed(
+                    draw,
+                    (desc_text_x, round(first_desc_y + idx * desc_step)),
+                    line,
+                    fill=pal["on2"],
+                    font=font_desc,
+                    emoji_size=desc_emoji_h,
+                    shadow=False,
+                    has_emoji=_has_emoji(line),
+                )
 
     return canvas if canvas.mode == "RGB" else canvas.convert("RGB")
 

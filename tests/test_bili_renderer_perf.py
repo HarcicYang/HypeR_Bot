@@ -48,6 +48,10 @@ def make_render_inputs() -> tuple[dict[str, Any], Image.Image, Image.Image]:
     description = (description_prefix * 100)[:1998] + "👑⚠"
     assert len(description) == 2000
     info: dict[str, Any] = {
+        "bvid": "BV1PerfTest26",
+        "tname_v2": "计算机技术",
+        "duration": 868,
+        "pubdate": 1797600000,
         "title": "【中文 English 2026】Bilibili 卡片性能测试 👑",
         "owner": {"name": "测试 UP 主 ⚠"},
         "desc": description,
@@ -84,6 +88,11 @@ def clear_render_caches() -> None:
     renderer_module._gradient_mask_cache.clear()
     renderer_module._avatar_mask_cache.clear()
     renderer_module._bar_mask_cache.clear()
+    renderer_module._rounded_mask_cache.clear()
+    renderer_module._glow_mask_cache.clear()
+    renderer_module._tonal_top_grad_cache.clear()
+    renderer_module._tonal_bot_grad_cache.clear()
+    renderer_module._tv_icon_cache.clear()
     renderer_module._icon_cache.clear()
     renderer_module._base_icons.clear()
     fonts = getattr(renderer_module._font_local, "fonts", None)
@@ -667,7 +676,47 @@ class BiliRendererPerformanceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertLessEqual(len(renderer_module._avatar_mask_cache), renderer_module._AVATAR_MASK_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._bar_mask_cache), renderer_module._BAR_MASK_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._rounded_mask_cache), renderer_module._ROUNDED_MASK_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._glow_mask_cache), renderer_module._GLOW_MASK_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._tonal_top_grad_cache), renderer_module._TONAL_GRAD_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._tonal_bot_grad_cache), renderer_module._TONAL_GRAD_CACHE_LIMIT)
+        self.assertLessEqual(len(renderer_module._tv_icon_cache), renderer_module._TV_ICON_CACHE_LIMIT)
         self.assertLessEqual(len(renderer_module._icon_cache), renderer_module._ICON_CACHE_LIMIT)
+
+    async def test_redesign_metadata_helpers_and_edge_cases(self) -> None:
+        self.assertEqual(renderer_module._video_zone({"tname_v2": "软件教程", "tname": "计算机技术"}), "软件教程")
+        self.assertEqual(renderer_module._video_zone({"tname_v2": "", "tname": "计算机技术"}), "计算机技术")
+        self.assertEqual(renderer_module._video_zone({}), "")
+        self.assertEqual(renderer_module._fmt_num(248_300), "24.8万")
+        self.assertEqual(renderer_module._fmt_num(6_280), "6,280")
+        self.assertEqual(renderer_module._fmt_num(125_000_000), "1.2亿")
+        self.assertEqual(renderer_module._fmt_num(-1), "-")
+        self.assertEqual(renderer_module._fmt_duration(868), "14:28")
+        self.assertEqual(renderer_module._fmt_duration(4215), "1:10:15")
+        self.assertEqual(renderer_module._fmt_duration(0), "")
+        self.assertEqual(renderer_module._clean_desc("-"), "")
+
+        views_icon = renderer_module._base_icon("views")
+        center_px = views_icon.getpixel((views_icon.width // 2, views_icon.height // 2))
+        self.assertIsInstance(center_px, int)
+        assert isinstance(center_px, int)
+        self.assertGreater(center_px, 0)
+
+        info, cover, avatar = make_render_inputs()
+        square_cover = cover.resize((640, 640))
+        minimal_info: dict[str, Any] = {
+            "bvid": "BV1TestMinimal",
+            "title": "极简边界测试：窄画幅无分区无简介长名称",
+            "owner": {"name": "这是一个非常非常长的测试UP主频道名字Official_2026"},
+            "desc": "-",
+            "tname_v2": "",
+            "tname": "",
+            "duration": 0,
+            "pubdate": 0,
+            "stat": {"view": 100, "like": 10, "coin": 5, "favorite": 2},
+        }
+        output = render(minimal_info, square_cover, avatar)
+        self.assertEqual(Image.open(BytesIO(output)).size, (640, 640))
 
     async def test_http_session_has_timeout_and_unload_closes_it(self) -> None:
         fake_session = Mock()
