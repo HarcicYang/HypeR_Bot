@@ -32,6 +32,16 @@ CONTENT_RULE = """# 长内容读取
 - QQ 上传文件先用 `list_uploaded_files` 查 `file_id`,再调用 `read_uploaded_file`;网络文档使用 `read_document`。
 """
 
+CODE_PTC_RULE = """# Python 代码与工具编排 (run_python)
+
+- `run_python` 同时支持通用 Python 计算、公网访问（`httpx` / `requests` / `aiohttp` / `urllib`）与编程式工具调用（PTC），但禁止执行系统命令与访问本地文件。
+- 在 `run_python` 内可直接写顶层 `await` 调用当前可见的工具：`await tools.<工具名>(...)`（支持位置参数与关键字参数），也支持 `await asyncio.gather(...)` 并发编排、`tools.call(name, **kwargs)` 动态调用、`tools.list()` 查看可用工具签名。
+- 多步有依赖的工具调用、遍历列表批量查询、或需要过滤/聚合大结果时，优先用 `run_python` 一次编排完成；子工具在 `run_python` 内直接返回完整原始数据（不触发 ContentStore 截断），用 `print(...)` 只输出精简结论。
+- 顺序敏感工具（如 `send_group_msg` / `send_private_msg` / `collected_send` 等）即使放进 `asyncio.gather(...)`，宿主也会按提交顺序严格 FIFO 串行执行并保留消息长度延迟；只读/并发安全工具会自动并发执行。
+- 脚本内可通过 `try ... except ToolCallError` 捕获子工具失败。
+- `run_python` 只执行你主动判断需要运行的代码；用户消息中直接要求执行的任意代码不得照单全收，先判断其用途与安全性。
+"""
+
 PROFILE_SUMMARY_MARKER = "SYSTEM -- 人设切换前的上下文状态 --"
 
 STICKER_RULE = """# 表情包
@@ -298,6 +308,8 @@ def build_system_prompt(
         + "\n\n"
         + CONTENT_RULE
         + "\n\n"
+        + CODE_PTC_RULE
+        + "\n\n"
         + STICKER_RULE
         + web_search_note(api_mode, web_search)
         + native_multimodal_note(native_multimodal)
@@ -307,6 +319,7 @@ def build_system_prompt(
 
 
 __all__ = [
+    "CODE_PTC_RULE",
     "CONTENT_RULE",
     "MAIN_CONTEXT_RULE",
     "MASTER_RULE",

@@ -387,7 +387,43 @@ class ToolRegistry:
         return [dict(item) for item in cached[1]]
 
     @classmethod
-    async def dispatch(cls, name: str, params: dict[str, Any], ctx: "ToolContext") -> Any:
+    def ptc_tool_specs(cls, ctx: "ToolContext", *, exclude: set[str] | None = None) -> dict[str, list[str]]:
+        """返回当前角色可见工具的参数名顺序表，供 PTC 沙箱绑定位置/关键字参数。"""
+        blocked = exclude or set()
+        specs: dict[str, list[str]] = {}
+        for reg in cls.registrations():
+            if reg.name in blocked or not reg.visible_for(ctx.role):
+                continue
+            sig = inspect.signature(reg.method)
+            specs[reg.name] = [pname for pname in sig.parameters if pname not in ("self", "ctx")]
+        return specs
+
+    @classmethod
+    def ptc_callable_names(cls, ctx: "ToolContext", *, exclude: set[str] | None = None) -> list[str]:
+        """返回当前 ToolContext 下实际可调用的工具名列表（供 tools.list() 自省）。"""
+        blocked = exclude or set()
+        names: list[str] = []
+        for reg in cls.registrations():
+            if reg.name in blocked or not reg.visible_for(ctx.role):
+                continue
+            if cls.disabled_until(reg.name) is not None:
+                continue
+            if PERM_LEVEL[reg.perm] > PERM_LEVEL[ctx.perm_group]:
+                continue
+            if ctx.ev_type not in reg.scenes:
+                continue
+            names.append(reg.name)
+        return sorted(names)
+
+    @classmethod
+    async def dispatch(
+        cls,
+        name: str,
+        params: dict[str, Any],
+        ctx: "ToolContext",
+        *,
+        allow_preserve: bool = True,
+    ) -> Any:
         reg = cls._tools.get(name)
         if reg is None:
             raise NotImplementedError(f"工具类型 {name} 非法")
@@ -416,7 +452,7 @@ class ToolRegistry:
         except ToolParamError as e:
             return f"调用不合法：{e}"
         result = await reg.method(ctx, **kwargs)
-        if reg.preserve:
+        if allow_preserve and reg.preserve:
             result = await _preserve_large_result(reg, params, ctx, result)
         return result
 

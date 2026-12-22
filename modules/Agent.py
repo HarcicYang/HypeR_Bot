@@ -470,12 +470,13 @@ class _Agent:
         from modules.AgentRuntime.image_cache import aclose as aclose_image_cache
         from modules.AgentRuntime.image_cache import clear_cache
         from modules.AgentRuntime.sticker_store import release_sticker_store
-        from modules.AgentTools import deepseek_web, document_tools, github_tools, webpage_tools
+        from modules.AgentTools import code_tools, deepseek_web, document_tools, github_tools, webpage_tools
         from modules.AgentTools.memory_store import release_shared_model
 
         closers = [
             self.api_manager.aclose(),
             browserless.aclose(),
+            code_tools.aclose(),
             deepseek_web.aclose(),
             document_tools.aclose(),
             github_tools.aclose(),
