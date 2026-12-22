@@ -2048,7 +2048,6 @@ class AgentCore:
                 # 保持服务端默认的并行工具调用能力;本层会等当前 assistant 的
                 # 全部 function_call 都补完 output 后才发起下一次请求。
                 "reasoning": {"effort": self.reasoning_effort},
-                "text": {"format": {"type": "json_object"}},
             }
             if self._uses_muse_encrypted_reasoning():
                 # Muse 无法重放裸 rs_ ID;无状态加密 reasoning 需要显式请求。
@@ -2064,7 +2063,6 @@ class AgentCore:
                 tools=self.tools,
                 tool_choice=tool_choice_n,
                 reasoning_effort=cast(Any, self.reasoning_effort),
-                response_format=cast(Any, {"type": "json_object"}),
                 extra_body=self.extra,
             )
 
