@@ -126,13 +126,16 @@ AI 聊天模块（`.chat`）需要在 `others` 中配置后端：
 ```
 
 Agent 的 `web_search` 与 `read_webpage` 默认使用 DeepSeek 官方
-[Search / Fetch API](https://api-docs.deepseek.com/guides/search)。DeepSeek API key 按以下顺序查找：
+[Search / Fetch API](https://api-docs.deepseek.com/guides/search)。`web_search` 支持文本搜索、
+以文搜图和以图搜图，并可通过 `include_content` 获取网页正文、通过 `original_question` 补充搜索意图。
+图片搜索返回的临时图片链接有效期为 7 天，可直接用于 `image` 消息段。
+DeepSeek API key 按以下顺序查找：
 
 1. `config.others.deepseek_api_key`
 2. 环境变量 `DEEPSEEK_API_KEY`
 3. 当前 `api_profiles.json` profile 的 `base_url` 为 `https://api.deepseek.com` 时，复用该 profile 的 `api_key`
 
-未配置 key、网络失败、限流或服务端不可用时，`web_search` 回退到原来的多引擎搜索；
+未配置 key、网络失败、限流或服务端不可用时，文本搜索回退到原来的多引擎搜索，图片搜索直接返回失败；
 `read_webpage` 回退到 HTTP + Trafilatura、Jina Reader 和静态 DOM 提取，不在服务器上启动 Chromium。
 DeepSeek Search 成功但没有结果时直接返回空结果，不会触发回退。
 DeepSeek Fetch 返回 HTTP 404 时，日志会附带目标 URL、官方错误信息和响应中的 `trace_id`，便于区分

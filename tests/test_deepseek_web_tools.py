@@ -41,7 +41,59 @@ class DeepSeekWebToolTests(unittest.IsolatedAsyncioTestCase):
             result = await SearchTools().web_search(self.ctx, "example")
 
         self.assertIn("Example", result)
-        deepseek_search.assert_awaited_once_with(self.ctx, "example", 5)
+        deepseek_search.assert_awaited_once_with(
+            self.ctx,
+            "example",
+            5,
+            search_type="text",
+            original_question="",
+            include_content=False,
+            image_url="",
+            image_base64="",
+            image_region=None,
+        )
+        fallback.assert_not_called()
+
+    async def test_web_search_forwards_text_options_and_formats_metadata(self) -> None:
+        results = [
+            {
+                "title": "Fresh result",
+                "url": "https://example.com/fresh",
+                "summary": "Short model summary",
+                "content": "Full page content",
+                "site_name": "Example News",
+                "date": "2026-12-25T08:00:00+08:00",
+                "authority": 3,
+                "rerank_score": 2.4,
+            }
+        ]
+        with (
+            patch.object(deepseek_web, "search", AsyncMock(return_value=results)) as deepseek_search,
+            patch.object(search_tools, "_do_search") as fallback,
+        ):
+            result = await SearchTools().web_search(
+                self.ctx,
+                "example",
+                max_results=99,
+                original_question="What changed today?",
+                include_content=True,
+            )
+
+        self.assertIn("Example News", result)
+        self.assertIn("权威度: 3/4", result)
+        self.assertIn("相关度: 2.40", result)
+        self.assertIn("Full page content", result)
+        deepseek_search.assert_awaited_once_with(
+            self.ctx,
+            "example",
+            50,
+            search_type="text",
+            original_question="What changed today?",
+            include_content=True,
+            image_url="",
+            image_base64="",
+            image_region=None,
+        )
         fallback.assert_not_called()
 
     async def test_web_search_empty_result_does_not_fallback(self) -> None:
@@ -74,6 +126,64 @@ class DeepSeekWebToolTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("Fallback", result)
         fallback.assert_called_once()
+
+    async def test_web_search_formats_image_results_without_fallback(self) -> None:
+        results = [
+            {
+                "title": "Poster",
+                "url": "https://example.com/page",
+                "summary": "A matching poster",
+                "image": {
+                    "url": "https://example.com/image",
+                    "thumbnail_url": "https://example.com/thumb",
+                    "image_alt": "Release poster",
+                },
+                "site_name": "Example",
+                "authority": 2,
+                "rerank_score": 2.1,
+            }
+        ]
+        with (
+            patch.object(deepseek_web, "search", AsyncMock(return_value=results)) as deepseek_search,
+            patch.object(search_tools, "_do_search") as fallback,
+        ):
+            result = await SearchTools().web_search(
+                self.ctx,
+                "same style",
+                search_type="image_to_image",
+                image_url="https://example.com/input.png",
+            )
+
+        self.assertIn("https://example.com/image", result)
+        self.assertIn("https://example.com/page", result)
+        self.assertIn("Release poster", result)
+        deepseek_search.assert_awaited_once_with(
+            self.ctx,
+            "same style",
+            5,
+            search_type="image_to_image",
+            original_question="",
+            include_content=False,
+            image_url="https://example.com/input.png",
+            image_base64="",
+            image_region=None,
+        )
+        fallback.assert_not_called()
+
+    async def test_image_search_failure_does_not_fall_back(self) -> None:
+        with (
+            patch.object(
+                deepseek_web,
+                "search",
+                AsyncMock(side_effect=deepseek_web.DeepSeekWebUnavailable("service down")),
+            ),
+            patch.object(search_tools, "_do_search") as fallback,
+        ):
+            result = await SearchTools().web_search(self.ctx, "poster", search_type="text_to_image")
+
+        self.assertIn("搜索失败", result)
+        self.assertIn("DeepSeek Search 不可用", result)
+        fallback.assert_not_called()
 
     async def test_read_webpage_uses_deepseek_before_local_chain(self) -> None:
         with (
@@ -164,6 +274,116 @@ class DeepSeekWebToolTests(unittest.IsolatedAsyncioTestCase):
             {"query": "missing", "count": 5, "need_content": False},
             deepseek_web.DEEPSEEK_SEARCH_TIMEOUT,
         )
+
+    async def test_deepseek_search_supports_text_options(self) -> None:
+        with patch.object(deepseek_web, "_post", AsyncMock(return_value={"results": []})) as post:
+            await deepseek_web.search(
+                self.ctx,
+                "DeepSeek release",
+                50,
+                original_question="What did DeepSeek release today?",
+                include_content=True,
+            )
+
+        post.assert_awaited_once_with(
+            self.ctx,
+            deepseek_web.DEEPSEEK_SEARCH_PATH,
+            {
+                "query": "DeepSeek release",
+                "count": 50,
+                "need_content": True,
+                "ori_question": "What did DeepSeek release today?",
+            },
+            deepseek_web.DEEPSEEK_SEARCH_TIMEOUT,
+        )
+
+    async def test_deepseek_search_supports_text_to_image(self) -> None:
+        with patch.object(deepseek_web, "_post", AsyncMock(return_value={"results": []})) as post:
+            await deepseek_web.search(self.ctx, "DeepSeek poster", 3, search_type="text_to_image")
+
+        post.assert_awaited_once_with(
+            self.ctx,
+            deepseek_web.DEEPSEEK_SEARCH_PATH,
+            {"type": "text_to_image", "query": "DeepSeek poster", "count": 3, "need_content": False},
+            deepseek_web.DEEPSEEK_IMAGE_SEARCH_TIMEOUT,
+        )
+
+    async def test_deepseek_search_supports_image_to_image_with_region(self) -> None:
+        with patch.object(deepseek_web, "_post", AsyncMock(return_value={"results": []})) as post:
+            await deepseek_web.search(
+                self.ctx,
+                "same style",
+                4,
+                search_type="image_to_image",
+                image_url="https://example.com/input.png",
+                image_region={"x_min": 0.1, "y_min": 0.2, "x_max": 0.9, "y_max": 0.8},
+            )
+
+        post.assert_awaited_once_with(
+            self.ctx,
+            deepseek_web.DEEPSEEK_SEARCH_PATH,
+            {
+                "type": "image_to_image",
+                "image": {
+                    "url": "https://example.com/input.png",
+                    "region": {"x_min": 0.1, "y_min": 0.2, "x_max": 0.9, "y_max": 0.8},
+                },
+                "query": "same style",
+                "count": 4,
+                "need_content": False,
+            },
+            deepseek_web.DEEPSEEK_IMAGE_SEARCH_TIMEOUT,
+        )
+
+    async def test_deepseek_search_normalizes_base64_and_rejects_invalid_images(self) -> None:
+        with patch.object(deepseek_web, "_post", AsyncMock(return_value={"results": []})) as post:
+            await deepseek_web.search(
+                self.ctx,
+                "",
+                1,
+                search_type="image_to_image",
+                image_base64="data:image/png;base64,QUJD",
+            )
+
+        post.assert_awaited_once_with(
+            self.ctx,
+            deepseek_web.DEEPSEEK_SEARCH_PATH,
+            {
+                "type": "image_to_image",
+                "image": {"base64": "QUJD"},
+                "count": 1,
+                "need_content": False,
+            },
+            deepseek_web.DEEPSEEK_IMAGE_SEARCH_TIMEOUT,
+        )
+
+        with (
+            patch.object(deepseek_web, "_post", AsyncMock()) as post,
+            self.assertRaisesRegex(ValueError, "只能提供一个"),
+        ):
+            await deepseek_web.search(
+                self.ctx,
+                "",
+                1,
+                search_type="image_to_image",
+                image_url="https://example.com/input.png",
+                image_base64="QUJD",
+            )
+        post.assert_not_called()
+
+        with (
+            patch.object(deepseek_web, "_post", AsyncMock()) as post,
+            self.assertRaisesRegex(ValueError, "x_max > x_min"),
+        ):
+            await deepseek_web.search(
+                self.ctx,
+                "",
+                1,
+                search_type="image_to_image",
+                image_url="https://example.com/input.png",
+                image_region={"x_min": 0.8, "x_max": 0.2},
+            )
+        post.assert_not_called()
 
     async def test_deepseek_fetch_request_contract(self) -> None:
         with patch.object(
