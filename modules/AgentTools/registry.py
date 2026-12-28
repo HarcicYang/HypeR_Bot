@@ -23,7 +23,7 @@ from hyperot.v2 import ClientAPI, Image, Mention, Message, Quote, Text
 
 from modules.AgentRuntime.config_io import set_config_other
 from modules.AgentRuntime.content_store import INLINE_CHARS, ContentStore
-from modules.AgentRuntime.models import EvType, PermGroup
+from modules.AgentRuntime.models import EvType, PermGroup, TurnMetrics
 
 config = configurator.BotConfig.get("hyper-bot")
 CONFIG_PATH = "config.json"
@@ -592,6 +592,23 @@ class ToolContext:
     self_id: int | None = None  # bot 自身 QQ
     runtime: Any = None  # Agent 核心暴露的受限接口
     role: Literal["main", "system"] = "main"
+    metrics: TurnMetrics = dataclasses.field(default_factory=TurnMetrics)
+    ptc_sends: list[str] = dataclasses.field(default_factory=list, init=False)
+    _group_sent_at: dict[int, float] = dataclasses.field(default_factory=dict, init=False)
+
+    async def send_message(self, scene: Literal["group", "private"], target: int, message: Message) -> str:
+        if scene == "group":
+            previous = self._group_sent_at.get(target)
+            delay = 0.5 if previous is None else previous + 1.5 - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            result = await self.actions.group(str(target)).send(message)
+            self._group_sent_at[target] = time.monotonic()
+        else:
+            result = await self.actions.user(str(target)).send(message)
+        if scene == self.ev_type and target == self.scene_id and self.metrics.first_reply_ms is None:
+            self.metrics.first_reply_ms = (time.monotonic() - self.metrics.started) * 1000
+        return str(result.message_id)
 
     async def create_msg(self, raw_mess: Any) -> Message:
         new_mess: list[Any] = []

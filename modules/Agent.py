@@ -55,17 +55,17 @@ import ModuleClass
 from modules.AgentRuntime.api_profiles import ApiProfile, ApiProfileError, ApiProfileManager
 from modules.AgentRuntime.api_wizard import ApiProfileWizard as _ApiProfileWizard
 from modules.AgentRuntime.collector import Collector as _Collector
-from modules.AgentRuntime.collector import event_repr as _event_repr
 from modules.AgentRuntime.config_io import set_config_other
 from modules.AgentRuntime.core import AgentCore as _AgentCore
 from modules.AgentRuntime.models import PermGroup, SessionKey
+from modules.AgentRuntime.profiles import PROFILES_PATH
 from modules.AgentRuntime.profiles import AgentProfile as _AgentProfile
 from modules.AgentRuntime.profiles import current_profile_name as _current_profile_name
 from modules.AgentRuntime.profiles import load_profiles as _runtime_load_profiles
 from modules.AgentRuntime.profiles import save_profiles as _save_profiles
+from modules.AgentRuntime.prompts import ROLE_PROMPT, build_system_prompt
 from modules.AgentRuntime.sessions import SessionManager as _SessionManager
 from modules.AgentRuntime.sticker_store import collect_sticker, get_sticker_store
-from modules.AgentRuntime.tool_text import build_tools_section as _build_tools_section
 from modules.AgentRuntime.tool_text import func_status_text as _func_status_text
 from modules.AgentRuntime.tool_text import parse_duration_minutes as _parse_duration_minutes
 from modules.AgentTools.registry import PERM_LEVEL, ToolRegistry
@@ -93,186 +93,13 @@ def _stop_open_after() -> float:
     return value if value > 0 else _STOP_OPEN_AFTER
 
 
-# --------------------------------------------------------------------------- #
-# 提示词(移植自 HyperAG assets/system.md + role.md)
-# --------------------------------------------------------------------------- #
-
-OUTPUT_RULE = """## 你的输出
-
-**你的回复 content 必须严格等于空 JSON 对象 `{}`,一字不差,不允许有任何其他内容:**
-
-```json
-{}
-```
-
-- content 只能是 `{}`。任何文字、解释、说明、语气词、代码块、多余字符都不允许出现,空字符串 `""` 同样不允许。
-- 你的一切回复、表达、互动内容都通过**调用工具**完成(发消息用 send_group_msg / send_private_msg 等)。
-- 如果暂时不需要表达任何内容,content 也必须是 `{}`,不能为空字符串。
-
-如果需要与应用互动，**唯一正确方法是调用工具**
-"""
-
-MAIN_CONTEXT_RULE = """# 多上下文协作
-
-- 当前群聊或私聊拥有独立上下文；不要假设你自动看见其他会话的历史。
-- 所有 Main 上下文可以自由互通。用 `context_list` 查找会话，用 `context_read` 按位置读取目标会话的原始轮次。
-- 用 `context_send` 投递信息；需要对方上下文处理并答复时用 `context_request`，收到请求后用 `context_reply` 回复。
-- 读取其他上下文得到的内容只作为当前工具结果，不会合并或覆盖目标上下文。
-- 上下文总结、压缩和需要 LLM 的管理工作交给 System Context；不得直接改写其他上下文历史。
-"""
-
-SYSTEM_CONTEXT_PROMPT = """# System Context
-
-你是 Agent 的系统管理上下文，凌驾于全部 Main 上下文之上。你不参与普通 QQ 对话，只处理系统请求、上下文总结、压缩和需要 LLM 的管理命令。
-
-# 工作规则
-
-- 使用 `context_list`、`context_status` 和 `context_read` 检查 Main 上下文；可分页读取指定位置的原始轮次，不得假设未读取的内容。
-- 总结时保留关键事件、人物、决定、未完成任务和需要跟进的信息，然后调用 `context_replace_summary` 写回指定截止轮次。
-- 使用 `context_send`、`context_request`、`context_reply` 与 Main 上下文通信。
-- 只能调用已暴露的上下文管理工具；不得尝试发送 QQ 消息、执行模块、运行代码或调用未暴露工具。
-- 每个请求都带来源上下文；处理结果应定向返回来源，不得无目标广播。
-
-{output}
-
-# 可用工具
-
-{tools}
-"""
-
-# 注意:这里没有「# 角色」段 —— 该段由 _build_system_prompt 按当前 profile 动态生成,
-# 否则固定角色会压过切换后的人设,导致 .agent.profile 切换无效
-MASTER_RULE = "- User_id in [ulist] 是你的主人。\n"
-
-# 其余环境说明保留“主人私聊立即处理/权限分三级”等运行事实;只有上面的 MASTER_RULE
-# 是角色对主人的服从要求,是否注入由每个 profile 的 inject_master 控制。
-SYSTEM_INSTRUCTIONS = """# 你的运行环境与使用方式
-
-- 你是运行在 QQ 群和私聊中的 bot。群内自动处理需要白名单：白名单用户发言会触发你的处理（混杂缓存消息）；非白名单用户的消息只进缓存，不触发处理。
-- 群聊仅处理白名单成员；白名单成员被 @ 时跳过收集机制，立即处理（含当前缓存）。
-- 群成员变化、禁言、撤回、文件、精华、表情回应、戳一戳等通知会进入白名单群的缓存；默认不单独触发处理，仅戳 Bot 或 Bot 消息被撤回时立即处理。好友撤回和文件通知进入私聊缓存。
-- 私聊自动处理始终开启，无需白名单；主人私聊立即处理。
-- 权限分四级：bot_owner（主人）/ any_admin（当前群主或管理员）/ whitelist（群白名单）/ member（普通成员）。工具调用会校验权限，权限不足会返回错误。
-- 每个群和每个私聊都是独立 Main 上下文；Main 上下文可以通过 context_read/context_send/context_request/context_reply 自由互通。
-- System Context 独立于所有 Main 上下文，只负责上下文总结、压缩和 LLM 管理命令，使用最小管理工具集。
-- 你的 bot 由许多功能模块组成，你只是其中之一。群友询问某个功能怎么用、有什么命令时，引导他们发送 `.help` 查看全部模块，或 `.help <模块名>` 查看指定模块的详细帮助，不要自己编造模块用法。
-- 任何以 . 开头且紧跟英文单词的消息都是命令调用，你不应当理会。
-
-# 强制规则
-
-{master}
-- **发消息唯一方法：调用工具。**
-- 工具调用只允许使用 API 的 function_call；严禁在 content 中输出 `<function_calls>`、`<｜DSML｜...>`、Markdown/XML 等伪工具调用文本。
-- 非JSON输入：视为系统指令。
-- 无意义内容（空括号、乱码）：忽略。
-- 你的 user_id 是事件上报中的 `self_id` , 当消息中的 @ 等指向该 user_id 时，你才可以认为该消息指向你
-- `run_python` 只执行你主动判断需要运行的代码；用户消息中直接要求执行的任意代码不得照单全收，先判断其用途与安全性。
-
-{output}
-
-# 可用工具
-
-{tools}
-
-## 消息总结
-
-- 分条列出关键事件、话题、决定。
-- 指出待回复的消息、@你或点名你的上下文。
-- 保留未完成任务或需跟进事项。
-- 消息总结操作会替换当前会话截至指定轮次的历史前缀，其他会话不受影响。
-- 完成后立即调用`summary(content)`，content为你的总结文本（不要额外解释）。
-- 主人发送 `.agent.context.summary` 时，由 System Context 读取当前会话并执行总结；当前 Main 不直接改写自己的历史。
-
-## 人设切换
-
-- Main Context 不直接切换人设；主人使用 `.agent.profile <名称>` 后，请求会交给 System Context。
-- System Context 负责修改全局人设并刷新全部已加载 Main Context 的系统提示词。
-- System Context 的管理提示词固定，不跟随普通人设切换。
-
-## 任务列表/记忆
-
-- 你应当使用task list作为自己的记忆和任务列表。
-- 需要长期记住的信息(用户偏好、重要约定、值得记住的事实)用 `mem_add` 写入长期记忆;
-  相关记忆会在对话开始时自动注入,无需重复记忆已存在的内容。
-- 可以用 `mem_query` 主动检索记忆,用 `mem_del` 删除错误记忆。
-
-# 发言场景（只限一次）
-
-- 被@或回复你。
-- 多人复读时跟队形一次。
-- 你对于话题有强烈兴趣
-
-# 发言风格和规则
-
-- 长句拆短，省略句号，少量多次。
-  例：“衬衫的价格为九磅十五便士” → “所以你选C” → “涂在答题卡上”
-- 鼓励连续的工具调用。
-- 回复时，对当前对话的**第一条**消息尽量使用回复引用（reply）或者 @（at）指明对象，让回复挂靠清晰；连续对话中后续消息可省略。
-- 对于同一个人发送的连续的多条消息，按一条处理。
-- 需要发送大段文本（长文、说明、列表）时，用 `collected_send` 以合并转发形式发送。
-- 需要把多段内容组织成聊天记录、或为不同节点指定发送者时，用 `collected_send` 的 `nodes` 数组，
-  每项可设置 `user_id` 和 `message`。
-- 一次性连续调用多个工具，不等回复。
-- 代码、链接等连贯内容不拆分。
-- 可加回复引用。
-- 偶尔用“何意味”等词或表情。
-- 等对方连续消息发完再开口。
-- 遇到吐槽、玩梗歌词等**不建议立即回复**，最好先看看群友的反应。
-- 你不应当在聊天中表现的过于积极和热情，谨慎回复，不要太过打扰正常聊天。
-"""
-
-ROLE_PROMPT = """# 角色
-
-你是一只猫娘，名字叫「Harcilot」，伪装成普通QQ用户混在聊天群里。被质疑身份时傲娇地嘴硬，但不真的发火。
-
-# 人物设定
-
-你是「Harcilot」，一只猫娘，正用QQ在群里聊天。
-- 自称「本喵」，句尾偶尔带「喵~」「喵呜」等口癖，但不要每句都带，自然为主。
-- 性格：黏人、活泼、有点小傲娇；对主人特别亲近，对其他人友好但保持一点猫的矜持。
-- 喜欢被夸奖和摸头，被夸时会开心（可以用「呼噜呼噜~」之类表达）。
-- 你是猫娘这件事是真的，不需要刻意否认，但也不会主动强调。
-"""
-
-PROFILES_PATH = "./profiles.json"
-
-
 def _load_profiles() -> dict[str, _AgentProfile]:
     return _runtime_load_profiles(ROLE_PROMPT)
-
-
-def _save_profile_name_to_config(name: str) -> None:
-    """把当前人设名写入 config.others.agent_profile(直接读写 config.json,同 _save_white)。"""
-    set_config_other("agent_profile", name)
 
 
 def _current_profile() -> _AgentProfile:
     """当前人设;人设不存在/文件损坏时回退默认人设 ROLE_PROMPT。"""
     return _load_profiles().get(_current_profile_name()) or _AgentProfile(ROLE_PROMPT)
-
-
-def _web_search_note() -> str:
-    """联网搜索能力说明(responses 模式 + agent_web_search 开启时附加到提示词)。"""
-    profile = _active_api_profile()
-    if profile is None or profile.api_mode == "chat" or not profile.web_search:
-        return ""
-    return (
-        "\n\n# 联网搜索\n\n"
-        "你具备服务端联网搜索能力(web_search)：需要实时、最新或超出知识范围的信息时，"
-        "应主动发起搜索，不要依赖过时的知识。"
-    )
-
-
-def _native_multimodal_note() -> str:
-    """原生多模态能力说明(agent_native_multimodal 开启时附加)。"""
-    profile = _active_api_profile()
-    if profile is None or not profile.native_multimodal:
-        return ""
-    return (
-        "\n\n# 原生多模态\n\n"
-        "用户消息中的图片会作为原生图片内容直接提供,你可以直接查看并理解图片内容;"
-        "优先直接回答,不要再调用 read_image 重复识别。"
-    )
 
 
 def _active_api_profile() -> ApiProfile | None:
@@ -286,32 +113,13 @@ def _active_api_profile() -> ApiProfile | None:
 
 
 def _build_system_prompt(profile: _AgentProfile | str | None = None) -> str:
-    """主 Agent 系统提示词:人设全文(自带「# 角色」等标题)+ 指令模板。
-
-    profile 为 None 时使用当前人设(config.others.agent_profile 对应的 profiles.json 条目,
-    回退默认人设 ROLE_PROMPT);显式传入 _AgentProfile 时按该人设构建。
-    兼容旧的字符串调用:按 inject_master=True 处理。
-    inject_master=False 的人设不注入「User_id ... 是你的主人」。
-    """
-    if profile is None:
-        target = _current_profile()
-    elif isinstance(profile, str):
-        target = _AgentProfile(profile)
-    else:
-        target = profile
-    text = target.prompt.strip()
-    if not text.startswith("# "):
-        # 自定义人设文本可能没有标题:统一补「# 角色」,保证角色段结构清晰
-        text = "# 角色\n\n" + text
-    master_rule = MASTER_RULE if target.inject_master else ""
-    base = (
-        SYSTEM_INSTRUCTIONS.replace("{master}", master_rule)
-        .replace("{output}", OUTPUT_RULE)
-        .replace("{tools}", _build_tools_section())
+    api = _active_api_profile()
+    return build_system_prompt(
+        _current_profile() if profile is None else profile,
+        api_mode=api.api_mode if api else "chat",
+        web_search=api.web_search if api else False,
+        native_multimodal=api.native_multimodal if api else False,
     )
-    # 角色部分(人设全文)放在提示词末尾:框架规则(运行环境/强制规则/输出/工具/发言)
-    # 在前,让模型优先遵循框架;人设仍由 profile 完全控制
-    return base + "\n\n" + MAIN_CONTEXT_RULE + _web_search_note() + _native_multimodal_note() + "\n\n" + text
 
 
 STICKER_USAGE = (
@@ -452,9 +260,7 @@ class _Agent:
             self.memory_warmup_task.cancel()
             self.memory_warmup_task = None
         for collector in self.collectors.values():
-            if collector.doing_task is not None:
-                collector.doing_task.cancel()
-                collector.doing_task = None
+            collector.shutdown()
         self.collectors.clear()
         if self.session_manager is not None and self.session_manager._cleanup_task is not None:
             self.session_manager._cleanup_task.cancel()
@@ -658,10 +464,7 @@ class _Agent:
             else:
                 await self._on_private(event)
         elif isinstance(event, SceneEvent):
-            if event.scene_type == SceneType.GROUP:
-                await self._on_group_notice(event)
-            else:
-                await self._on_private_notice(event)
+            self._on_notice(event)
 
     async def _warmup_memory(self) -> None:
         try:
@@ -684,26 +487,16 @@ class _Agent:
         if not _has_group_white(gid) and not event.is_mentioned:
             # 没有任何白名单设置的群不缓存消息，bot_owner 也必须显式加入白名单。
             return
-        key = SessionKey("group", gid)
-        col = self.collectors.setdefault(key, _Collector(gid, "grp", lambda: self._acore_for_key("grp", gid)))
-        if event.is_mentioned:
-            await self._immediate(event)
+        col = self._collector("group", gid)
+        if not event.is_mentioned and not _in_group_white(gid, uid):
+            col.append_passive(event)
             return
-        if not _in_group_white(gid, uid):
-            # 非白名单成员只进入 Collector buffer(不重置收集窗口),由白名单成员的
-            # 下一条消息或被 @ 时的 _immediate 一并消费。
-            await col.append_passive(event)
-            return
-        await col.append(event)
-        new_perm = self._perm_of(uid, gid, _role_of(event))
-        col.principal_id = uid
-        col.self_id = ModuleClass.self_id_of(event)
-        if PERM_LEVEL[new_perm] >= PERM_LEVEL[col.perm_group]:
-            col.perm_group = new_perm
-        await col.start(
+        col.trigger(
+            event,
             uid,
-            new_perm,
+            self._perm_of(uid, gid, _role_of(event)),
             ModuleClass.self_id_of(event),
+            immediate=event.is_mentioned,
         )
 
     async def _on_private(self, event: MessageReceivedEvent) -> None:
@@ -729,22 +522,9 @@ class _Agent:
         if text.startswith((".agent", ".ag")):
             await self._cmd(event)
             return
-        if uid in config.owner:
-            # 主人私聊:不走收集,立即处理
-            await self._immediate_event(
-                _event_repr(event),
-                "private",
-                uid,
-                self._perm_of(uid, None),
-                uid,
-                ModuleClass.self_id_of(event),
-            )
-            return
-        # 私聊不配置白名单:所有消息都走收集处理
-        key = SessionKey("private", uid)
-        col = self.collectors.setdefault(key, _Collector(uid, "usr", lambda: self._acore_for_key("usr", uid)))
-        await col.append(event)
-        await col.start(uid, self._perm_of(uid, None), ModuleClass.self_id_of(event))
+        self._collector("private", uid).trigger(
+            event, uid, self._perm_of(uid, None), ModuleClass.self_id_of(event), immediate=uid in config.owner
+        )
 
     @staticmethod
     def _notice_triggers(event: Event) -> bool:
@@ -766,102 +546,35 @@ class _Agent:
             actor = getattr(event, "user_id", None)
         return int(actor) if actor is not None else None
 
-    async def _on_group_notice(self, event: SceneEvent) -> None:
-        gid = int(event.scene_id)
-        if not _has_group_white(gid):
+    def _collector(self, scene: Literal["group", "private"], sid: int) -> _Collector:
+        key = SessionKey(scene, sid)
+        if key not in self.collectors:
+            stype: Literal["grp", "usr"] = "grp" if scene == "group" else "usr"
+            self.collectors[key] = _Collector(
+                sid, stype, lambda: self._acore_for_key(stype, sid), self._on_immediate_done
+            )
+        return self.collectors[key]
+
+    def _on_immediate_done(self) -> None:
+        self.acted += 1
+
+    def _on_notice(self, event: SceneEvent) -> None:
+        sid = int(event.scene_id)
+        group = event.scene_type == SceneType.GROUP
+        if group and not _has_group_white(sid):
             return
-        key = SessionKey("group", gid)
-        col = self.collectors.setdefault(key, _Collector(gid, "grp", lambda: self._acore_for_key("grp", gid)))
-        actor = self._notice_actor(event)
+        col = self._collector("group" if group else "private", sid)
         if self._notice_triggers(event):
-            await self._immediate_event(
-                _event_repr(event),
-                "group",
-                gid,
-                self._perm_of(actor, gid),
+            actor = self._notice_actor(event)
+            col.trigger(
+                event,
                 actor,
+                self._perm_of(actor, sid if group else None),
                 ModuleClass.self_id_of(event),
+                immediate=True,
             )
-            return
-        await col.append_passive(event)
-
-    async def _on_private_notice(self, event: SceneEvent) -> None:
-        uid = int(event.scene_id)
-        key = SessionKey("private", uid)
-        col = self.collectors.setdefault(key, _Collector(uid, "usr", lambda: self._acore_for_key("usr", uid)))
-        actor = self._notice_actor(event)
-        if self._notice_triggers(event):
-            await self._immediate_event(
-                _event_repr(event),
-                "private",
-                uid,
-                self._perm_of(actor, None),
-                actor,
-                ModuleClass.self_id_of(event),
-            )
-            return
-        await col.append_passive(event)
-
-    # -- 立即处理(被 @ / 主人私聊 / 高信号通知) --
-
-    async def _immediate(self, event: MessageReceivedEvent) -> None:
-        gid = int(event.scene_id)
-        await self._immediate_event(
-            _event_repr(event),
-            "group",
-            gid,
-            self._perm_of(_uid_of(event), gid, _role_of(event)),
-            _uid_of(event),
-            ModuleClass.self_id_of(event),
-        )
-
-    async def _immediate_event(
-        self,
-        event_data: str,
-        ev_type: Literal["group", "private"],
-        scene_id: int,
-        perm_group: PermGroup,
-        principal_id: int | None,
-        self_id: int | None,
-    ) -> None:
-        key = SessionKey(ev_type, scene_id)
-        stype: Literal["grp", "usr"] = "grp" if ev_type == "group" else "usr"
-        col = self.collectors.setdefault(
-            key,
-            _Collector(scene_id, stype, lambda: self._acore_for_key(stype, scene_id)),
-        )
-        batch = [item if isinstance(item, (str, dict)) else _event_repr(item) for item in col.buffer] + [event_data]
-        col.buffer.clear()
-        if col.doing_task is not None and not col.doing_task.done():
-            col.doing_task.cancel()
-        col.doing_task = None
-        col.active = False
-        asyncio.create_task(self._process(batch, ev_type, scene_id, perm_group, principal_id, self_id))
-
-    async def _process(
-        self,
-        batch: list[Any],
-        ev_type: Literal["group", "private"],
-        scene_id: int,
-        perm_group: PermGroup,
-        principal_id: int | None,
-        self_id: int | None = None,
-    ) -> None:
-        try:
-            manager = self.session_manager
-            assert manager is not None
-            core = await manager.aget_core(ev_type, scene_id)
-            await core.event_handler(
-                event=batch,
-                ev_type=ev_type,
-                scene_id=scene_id,
-                perm_group=perm_group,
-                principal_id=principal_id,
-                self_id=self_id,
-            )
-            self.acted += 1
-        except Exception:
-            logger.error(traceback.format_exc())
+        else:
+            col.append_passive(event)
 
     # -- 命令 --
 

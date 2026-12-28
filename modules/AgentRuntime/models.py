@@ -18,6 +18,46 @@ EvType = Literal["group", "private", "system", "nonmsg"]
 PermGroup = Literal["member", "whitelist", "any_admin", "bot_owner"]
 
 
+@dataclasses.dataclass
+class TurnMetrics:
+    started: float = dataclasses.field(default_factory=lambda: time.monotonic())
+    collect_ms: float = 0
+    queue_ms: float = 0
+    rag_ms: float = 0
+    llm_wait_ms: float = 0
+    llm_ms: float = 0
+    llm_calls: int = 0
+    tool_ms: float = 0
+    tool_calls: int = 0
+    ptc_calls: int = 0
+    format_retries: int = 0
+    first_reply_ms: float | None = None
+    usage: dict[str, int] = dataclasses.field(default_factory=dict)
+    status: str = "completed"
+    trigger: str = "internal"
+
+    def add_usage(self, usage: Any) -> None:
+        if usage is None:
+            return
+        if not isinstance(usage, dict):
+            usage = usage.model_dump()
+        details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details") or {}
+        counts = {
+            "input_tokens": usage.get("input_tokens", usage.get("prompt_tokens")),
+            "output_tokens": usage.get("output_tokens", usage.get("completion_tokens")),
+            "cached_tokens": details.get("cached_tokens", usage.get("prompt_cache_hit_tokens")),
+        }
+        for key, count in counts.items():
+            if isinstance(count, int):
+                self.usage[key] = self.usage.get(key, 0) + count
+
+    def report(self, scene: EvType) -> dict[str, Any]:
+        fields = dataclasses.asdict(self)
+        fields["scene"] = scene
+        fields["total_ms"] = (time.monotonic() - fields.pop("started")) * 1000
+        return {key: round(value, 2) if isinstance(value, float) else value for key, value in fields.items()}
+
+
 @dataclasses.dataclass(frozen=True)
 class SessionKey:
     scene_type: Literal["group", "private", "system"]

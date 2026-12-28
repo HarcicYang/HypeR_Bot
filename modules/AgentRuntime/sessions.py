@@ -138,11 +138,8 @@ class SessionManager:
             core = self.cores[key]
             if key.scene_type == "system":
                 continue
-            # 收集窗口活跃(已排程/正在回复/doing_task 存活)时保留核心,不回收。
             col = collectors.get(key)
-            if col is not None and (
-                col.active or col.replying or (col.doing_task is not None and not col.doing_task.done())
-            ):
+            if col is not None and col.active:
                 continue
             if core.working or core._wakeup_pending:
                 continue

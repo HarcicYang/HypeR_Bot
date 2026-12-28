@@ -101,12 +101,10 @@ class StickerTools(AgentToolBase):
         # 必须用 OneBotImage 并置 is_emoji=True:基类 Image 经 _adapting_encoder 编码时
         # 没有该字段,wire 上 is_emoji 回落为 false,表情包会被当成普通图片发出
         message = Message(OneBotImage(source="file://" + os.path.abspath(path), is_emoji=True))
-        if ctx.ev_type == "group":
-            result = await ctx.actions.group(str(ctx.scene_id)).send(message)
-        else:
-            result = await ctx.actions.user(str(ctx.scene_id)).send(message)
+        scene = "group" if ctx.ev_type == "group" else "private"
+        message_id = await ctx.send_message(scene, ctx.scene_id, message)
         LAST_SENT[scene_key] = time.time()
-        return f"表情包 #{sticker_id} 已发送：message_id={result.message_id}"
+        return f"表情包 #{sticker_id} 已发送：message_id={message_id}"
 
     @tool(group="sticker", scenes=("group", "private"))
     async def sticker_list(self, ctx: ToolContext, limit: int = 10) -> str:

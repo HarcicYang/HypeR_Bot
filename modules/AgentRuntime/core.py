@@ -10,6 +10,7 @@ import re
 import time
 import traceback
 from collections import OrderedDict
+from contextvars import ContextVar
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
@@ -24,6 +25,8 @@ from modules.AgentRuntime.capture import CaptureActions as _CaptureActions
 from modules.AgentRuntime.capture import decode_message_event as _decode_event
 from modules.AgentRuntime.config_io import set_config_other
 from modules.AgentRuntime.dsml import parse_embedded_tool_calls as _parse_embedded_tool_calls
+from modules.AgentRuntime.event_text import batch_from_content, event_lines, image_sources
+from modules.AgentRuntime.history_text import clip_text, recent_history, summary_blocks
 from modules.AgentRuntime.models import (
     HISTORY_PATH,
     TASKS_PATH,
@@ -31,6 +34,7 @@ from modules.AgentRuntime.models import (
     EvType,
     PermGroup,
     SessionKey,
+    TurnMetrics,
 )
 from modules.AgentRuntime.profiles import AgentProfile as _AgentProfile
 from modules.AgentRuntime.profiles import current_profile_name as _current_profile_name
@@ -48,19 +52,15 @@ from modules.AgentRuntime.prompts import (
 from modules.AgentRuntime.prompts import (
     build_system_prompt as _build_system_prompt,
 )
-from modules.AgentRuntime.tool_text import build_tools_section as _build_tools_section
 from modules.AgentTools.registry import ToolContext, ToolRegistry
 
 config = configurator.BotConfig.get("hyper-bot")
 logger = hyperogger.Logger()
 logger.set_level(config.log_level)
 
-# 缓冲条目是 pydantic repr（如 OneBotImage(source='...', ...)），多模态通道按此提取图片来源。
-_REPR_IMAGE_RE = re.compile(r"(?:OneBot)?Image\(source='([^']+)'")
-_REPR_TEXT_RE = re.compile(r"(?:OneBot)?Text\(text=(?:'((?:\\.|[^'])*)'|\"((?:\\.|[^\"])*)\")\)")
-
 _semaphore: asyncio.Semaphore | None = None
 _semaphore_limit = 0
+_turn_metrics = ContextVar[TurnMetrics | None]("agent_turn_metrics", default=None)
 
 # Google 官方文档给出的占位签名,用于历史消息兜底
 # https://ai.google.dev/gemini-api/docs/thought-signatures
@@ -176,56 +176,37 @@ def _write_core_files(
 
 def _clip_rag_query(text: str, limit: int = _RAG_QUERY_LIMIT) -> str:
     """Limit a RAG query while keeping both the beginning and latest content."""
-    text = text.strip()
-    if len(text) <= limit:
-        return text
-    head = limit // 2
-    return text[:head] + "\n...\n" + text[-(limit - head - 5) :]
-
-
-def _rag_text_from_value(value: Any) -> str:
-    """从缓冲条目（pydantic repr 字符串）/ 压缩摘要中提取面向检索与时间线的文本。"""
-    if isinstance(value, list):
-        parts = [_rag_text_from_value(item) for item in value]
-        return "\n".join(part for part in parts if part)
-    if not isinstance(value, dict):
-        return str(value).strip() if value is not None else ""
-
-    if value.get("compressed") and isinstance(value.get("summary"), str):
-        return value["summary"].strip()
-
-    payload = value.get("payload")
-    if payload is not value:
-        if isinstance(payload, str):
-            try:
-                payload = json.loads(payload)
-            except json.JSONDecodeError:
-                return payload.strip()
-        return _rag_text_from_value(payload)
-    return ""
+    return clip_text(text.strip(), limit)
 
 
 def _build_rag_query(event: Any) -> str:
     """Build a semantic query from event content, excluding protocol metadata."""
-    if event is None:
-        return ""
-    if isinstance(event, str):
-        try:
-            parsed = json.loads(event)
-        except json.JSONDecodeError:
-            return _clip_rag_query(event)
-        return _clip_rag_query(_rag_text_from_value(parsed))
-    return _clip_rag_query(_rag_text_from_value(event))
+    return _clip_rag_query("\n".join(event_lines(event, query=True)))
 
 
 def _has_meaningful_memory_query(text: str) -> bool:
-    message_texts = [single or double for single, double in _REPR_TEXT_RE.findall(text)]
-    if message_texts:
-        text = " ".join(message_texts)
-    elif "Message(segments=" in text:
-        return False
-    text = re.sub(r"(?:OneBot)?Image\([^)]*\)|\[图片\]", "", text)
-    return len(re.sub(r"[^\w\u4e00-\u9fff]+", "", text)) >= 2
+    return len(re.sub(r"[\W_]+", "", text.replace("[图片]", ""))) >= 2
+
+
+class ToolFormatError(ValueError):
+    """模型返回了无法解析的工具参数。"""
+
+
+def _invalid_json_constant(value: str) -> None:
+    raise ValueError(value)
+
+
+def _tool_arguments(action: dict[str, Any]) -> dict[str, Any]:
+    raw = action.get("arguments")
+    if not isinstance(raw, str):
+        raise ToolFormatError(f"{action['name']} 缺少 JSON 参数字符串")
+    try:
+        params = json.loads(raw, parse_constant=_invalid_json_constant)
+    except (ValueError, RecursionError) as error:
+        raise ToolFormatError(f"{action['name']} 的参数不是合法 JSON") from error
+    if not isinstance(params, dict):
+        raise ToolFormatError(f"{action['name']} 的参数必须是 JSON 对象")
+    return params
 
 
 @contextlib.asynccontextmanager
@@ -415,25 +396,15 @@ class AgentCore:
         else:
             self.history.insert(0, {"role": "system", "content": new_content})
 
-    def _history_text_for_summary(self, messages: list[Any] | None = None) -> str:
-        """把当前 history 压成可供 LLM 摘要的紧凑文本(跳过 system,截断长消息)。"""
-        lines: list[str] = []
-        for m in messages if messages is not None else self.history:
-            if not isinstance(m, dict) or m.get("role") == "system":
-                continue
-            role = str(m.get("role"))
-            content = str(m.get("content", ""))
-            if role == "tool":
-                content = f"工具结果: {content}"
-            elif role == "assistant" and m.get("tool_calls"):
-                names = [
-                    str(tc.get("function", {}).get("name", "")) for tc in m.get("tool_calls") if isinstance(tc, dict)
-                ]
-                content = content or f"调用工具: {', '.join(names)}"
-            content = re.sub(r"\s+", " ", content).strip()
-            if content:
-                lines.append(f"{role}: {content[:1200]}")
-        return "\n".join(lines)
+    def _history_text_for_summary(self, messages: list[Any] | None = None, existing_summary: str = "") -> str:
+        budget = max(1, int(config.others.get("agent_summary_input_chars") or 60000))
+        turns = self._turns_from_messages(self.history if messages is None else messages)
+        text = recent_history(turns, budget)
+        if existing_summary:
+            remaining = budget - len(text) - len("已有摘要:\n\n\n新增记录:\n")
+            if remaining > 0:
+                text = f"已有摘要:\n{clip_text(existing_summary, remaining)}\n\n新增记录:\n{text}"
+        return text
 
     def _has_substantive_history(self) -> bool:
         return any(
@@ -466,69 +437,43 @@ class AgentCore:
         turns: list[list[dict[str, Any]]] = []
         current: list[dict[str, Any]] = []
         for message in messages:
+            if not isinstance(message, dict) or message.get("role") == "system":
+                continue
             if message.get("role") == "user":
                 if current:
                     turns.append(current)
                 current = [message]
-            elif current:
+            else:
                 current.append(message)
         if current:
             turns.append(current)
         return turns
-
-    def _summary_message_text(self, message: dict[str, Any]) -> str:
-        role = str(message.get("role") or "unknown")
-        content = message.get("content")
-        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-        if role == "assistant" and message.get("tool_calls"):
-            names = []
-            for call in message.get("tool_calls") or []:
-                function = call.get("function") if isinstance(call, dict) else None
-                if isinstance(function, dict):
-                    names.append(str(function.get("name") or "?"))
-            if names:
-                text = (text + "\n" if text else "") + "工具调用: " + ", ".join(names)
-        elif role == "tool":
-            text = f"工具 {message.get('name') or '?'} 返回: {text}"
-        return f"{role}: {self._short_text(text, 4000)}"
 
     def _profile_summary_chunks(self, messages: list[dict[str, Any]]) -> list[str]:
         max_chars = max(2000, int(config.others.get("agent_profile_summary_chunk_chars") or 24000))
         chunks: list[str] = []
         current: list[str] = []
         current_chars = 0
-        for message in messages:
-            block = self._summary_message_text(message)
-            if len(block) > max_chars:
-                block = block[:max_chars]
-            if current and current_chars + len(block) + 1 > max_chars:
-                chunks.append("\n".join(current))
-                current = []
-                current_chars = 0
-            current.append(block)
-            current_chars += len(block) + 1
+        for lines in summary_blocks(self._turns_from_messages(messages), min(4000, max_chars)):
+            turn = "\n".join(lines)
+            for block in [turn] if len(turn) <= max_chars else lines:
+                if current and current_chars + len(block) > max_chars:
+                    chunks.append("\n".join(current))
+                    current = []
+                    current_chars = 0
+                current.append(block)
+                current_chars += len(block) + 1
         if current:
             chunks.append("\n".join(current))
         return chunks
 
     async def _summary_completion(self, system_prompt: str, text: str, max_tokens: int) -> str:
         """Run one text-only summary request through the configured API mode."""
+        messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": text}]
         if self.api_mode == "responses":
-            async with _llm_concurrency_guard():
-                response = await asyncio.wait_for(
-                    self._oai.responses.create(
-                        model=self.model,
-                        input=cast(
-                            Any,
-                            [
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": text},
-                            ],
-                        ),
-                        max_output_tokens=max_tokens,
-                    ),
-                    timeout=90,
-                )
+            response = await self._request_model(
+                model=self.model, input=messages, max_output_tokens=max_tokens, request_timeout=90
+            )
             result = str(getattr(response, "output_text", "") or "").strip()
             if result:
                 return result
@@ -542,23 +487,14 @@ class AgentCore:
                         parts.append(str(part_text))
             return "".join(parts).strip()
 
-        async with _llm_concurrency_guard():
-            response = await asyncio.wait_for(
-                self._oai.chat.completions.create(
-                    model=self.model,
-                    messages=cast(
-                        Any,
-                        [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": text},
-                        ],
-                    ),
-                    temperature=0.2,
-                    max_tokens=max_tokens,
-                    extra_body=self.extra,
-                ),
-                timeout=90,
-            )
+        response = await self._request_model(
+            model=self.model,
+            messages=messages,
+            temperature=0.2,
+            max_tokens=max_tokens,
+            extra_body=self.extra,
+            request_timeout=90,
+        )
         return (response.choices[0].message.content or "").strip()
 
     async def _generate_profile_switch_summary(
@@ -664,7 +600,7 @@ class AgentCore:
     def _fallback_summary(self, text: str) -> str:
         lines = text.splitlines()
         tail = lines[-120:]
-        return "上下文自动总结不可用,降级为原文摘录:\n" + "\n".join(line[:500] for line in tail)
+        return "上下文自动总结不可用,降级为原文摘录:\n" + "\n".join(clip_text(line, 500) for line in tail)
 
     async def _generate_history_summary(
         self,
@@ -672,11 +608,9 @@ class AgentCore:
         existing_summary: str = "",
     ) -> str:
         """让 LLM 自动压缩当前历史;失败时降级为原文摘录。"""
-        text = self._history_text_for_summary(messages)
+        text = self._history_text_for_summary(messages, existing_summary)
         if not text.strip():
             return "（当前无对话历史）"
-        if existing_summary:
-            text = f"已有摘要:\n{existing_summary}\n\n新增记录:\n{text}"
         try:
             summary = await self._summary_completion(
                 (
@@ -684,7 +618,7 @@ class AgentCore:
                     "保留关键话题、事件、人物关系、未完成任务与需要跟进的事项。"
                     "不要寒暄，直接输出摘要。"
                 ),
-                text[-int(config.others.get("agent_summary_input_chars") or 60000) :],
+                text,
                 2000,
             )
             if summary:
@@ -721,6 +655,7 @@ class AgentCore:
         self._auto_summary_task = asyncio.create_task(self._run_auto_summary())
 
     async def _run_auto_summary(self) -> None:
+        _turn_metrics.set(None)
         logger.info("历史超过阈值，自动总结上下文")
         try:
             await self._acquire_processing_slot()
@@ -1343,11 +1278,7 @@ class AgentCore:
     def _build_system_prompt_for_role(self) -> str:
         """按角色重建 Main 或 System Context 提示词。"""
         if self.role == "system":
-            return (
-                SYSTEM_CONTEXT_PROMPT.replace("{output}", OUTPUT_RULE)
-                .replace("{tools}", _build_tools_section(role="system"))
-                .replace("{content}", CONTENT_RULE)
-            )
+            return SYSTEM_CONTEXT_PROMPT.replace("{output}", OUTPUT_RULE).replace("{content}", CONTENT_RULE)
         base = _build_system_prompt(
             api_mode=self.api_mode,
             web_search=self.web_search,
@@ -1471,37 +1402,49 @@ class AgentCore:
         principal_id: int | None = None,
         self_id: int | None = None,
         tool_choice: str = "auto",
+        metrics: TurnMetrics | None = None,
     ) -> None:
-        await self._acquire_processing_slot()
+        metrics = metrics or TurnMetrics()
+        token = _turn_metrics.set(metrics)
         try:
+            await self._acquire_processing_slot()
             try:
+                metrics.queue_ms = max(0, (time.monotonic() - metrics.started) * 1000 - metrics.collect_ms)
                 await self._event_handler_with_slot(
                     event=event,
                     ev_type=ev_type,
                     scene_id=scene_id,
+                    metrics=metrics,
                     perm_group=perm_group,
                     principal_id=principal_id,
                     self_id=self_id,
                     tool_choice=tool_choice,
                 )
-            except asyncio.CancelledError:
-                raise
             except Exception as error:
+                metrics.status = "failed"
                 logger.error("Agent Core 最终处理异常：\n" + traceback.format_exc())
                 await self._notify_execution_error(ev_type, scene_id, error)
+            finally:
+                await self._release_processing_slot()
+        except asyncio.CancelledError:
+            metrics.status = "aborted"
+            raise
         finally:
-            await self._release_processing_slot()
+            _turn_metrics.reset(token)
+            logger.info("[AgentTurn] " + json.dumps(metrics.report(ev_type), ensure_ascii=False))
 
     async def _event_handler_with_slot(
         self,
         event: Any,
         ev_type: EvType,
         scene_id: int,
+        metrics: TurnMetrics,
         perm_group: PermGroup = "member",
         principal_id: int | None = None,
         self_id: int | None = None,
         tool_choice: str = "auto",
     ) -> None:
+        rag_started = time.monotonic()
         query_text = "" if event is None else _build_rag_query(event)
         rag_context = ""
         if query_text.strip() and self.memory.count() > 0 and _has_meaningful_memory_query(query_text):
@@ -1510,11 +1453,22 @@ class AgentCore:
                 logger.debug(f"注入 RAG 记忆 {len(rag_context)} 字符")
             except Exception:
                 rag_context = ""
+        metrics.rag_ms = (time.monotonic() - rag_started) * 1000
         self._sync_api_runtime()
         await self._ensure_profile_context()
         self._flush_notices()
         sys_msg = "如果要回复消息，唯一正确方法是调用工具"
-        start_time = time.time()
+        ctx = ToolContext(
+            actions=self.bot_api,
+            ev_type=ev_type,
+            scene_id=scene_id,
+            perm_group=perm_group,
+            principal_id=principal_id,
+            self_id=self_id,
+            runtime=self,
+            role=self.role,
+            metrics=metrics,
+        )
         stop_ev = asyncio.Event()
         self._stop_ev = stop_ev
         self._processing_started = time.monotonic()
@@ -1545,16 +1499,6 @@ class AgentCore:
         try:
             while not timer_ev.is_set() and not stop_ev.is_set():
                 try:
-                    ctx = ToolContext(
-                        actions=self.bot_api,
-                        ev_type=ev_type,
-                        scene_id=scene_id,
-                        perm_group=perm_group,
-                        principal_id=principal_id,
-                        self_id=self_id,
-                        runtime=self,
-                        role=self.role,
-                    )
                     task = asyncio.create_task(
                         self._event_handler(
                             data=ev_data,
@@ -1588,32 +1532,26 @@ class AgentCore:
                         if exc is not None:
                             raise exc
                     break
+                except ToolFormatError as e:
+                    metrics.status = "failed"
+                    await self.save()
+                    await self._notify_execution_error(ev_type, scene_id, e)
+                    break
                 except openai.BadRequestError as e:
                     bad_retries += 1
                     if bad_retries >= 3:
                         # 连续 3 次请求被拒(如提示词缺 json 字样等固定问题),放弃本次处理,避免死循环
                         logger.error("连续 3 次 BadRequestError，放弃本次处理")
+                        metrics.status = "failed"
                         await self._notify_execution_error(ev_type, scene_id, e)
                         break
                     logger.warning(traceback.format_exc())
                     await self._history_fix()
-                except (NotImplementedError, RuntimeError) as e:
-                    error_retries += 1
-                    await self._history_fix()
-                    if error_retries >= 5:
-                        logger.error(f"{e}, 重试次数过多，放弃")
-                        await self._notify_execution_error(ev_type, scene_id, e)
-                        break
-                    sys_msg = repr(e)
-                    logger.warning(f"{e}, {retry_delay}s 后重试")
-                    if await sleep_or_stop(retry_delay, stop_ev):
-                        stopped = True
-                        break
-                    retry_delay += 2
                 except Exception as e:
                     error_retries += 1
                     await self._history_fix()
                     if error_retries >= 5:
+                        metrics.status = "failed"
                         logger.error(f"{e}, 重试次数过多，放弃")
                         await self._notify_execution_error(ev_type, scene_id, e)
                         break
@@ -1623,7 +1561,11 @@ class AgentCore:
                         stopped = True
                         break
                     retry_delay += 2
-            if timed_out and ev_type == "system":
+            if timer_ev.is_set():
+                metrics.status = "timeout"
+            elif stop_ev.is_set():
+                metrics.status = "aborted"
+            if metrics.status == "timeout" and ev_type == "system":
                 logger.error("System Context 处理超时，已终止本次请求")
                 await self._notify_execution_error(
                     ev_type,
@@ -1646,16 +1588,12 @@ class AgentCore:
                 task.cancel("外层处理结束")
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
-            duration = time.time() - start_time
-            if stopped:
-                logger.info(f"处理已被用户中止，用时 {duration:.3f}s")
-            else:
-                logger.info(f"处理完成，用时 {duration:.3f}s")
             # 事件处理已结束:此时注入内部通知,不会打断 tool_calls 配对。
             self._flush_notices()
             await self._finish_pending_summary()
-            # 锁已释放,再调度自动总结;任务内部自行抢锁,与后续事件处理串行。
-            self._maybe_schedule_auto_summary()
+            current = asyncio.current_task()
+            if current is not None and not current.cancelling():
+                self._maybe_schedule_auto_summary()
 
     async def _event_handler(
         self,
@@ -1676,17 +1614,34 @@ class AgentCore:
                 dup = last_user is not None and last_user.get("content") == data
                 if not dup:
                     self.history.append({"role": "user", "content": data})
+            correction = ""
+            retries = 0
             while True:
-                resp = await self._llm_create(tool_choice_n)
+                resp = await self._llm_create(tool_choice_n, correction)
                 actions, assistant_msg = self._parse_output(resp)
+                try:
+                    func_actions = [(act, _tool_arguments(act)) for act in actions if act["kind"] == "function"]
+                except ToolFormatError as error:
+                    if retries >= 3:
+                        raise
+                    correction = f"{error}。本批工具均未执行，请重新生成整批调用，每个工具的参数都必须是 JSON 对象。"
+                    retries += 1
+                    ctx.metrics.format_retries += 1
+                    logger.warning(correction)
+                    continue
+                correction = ""
+                retries = 0
                 logger.info(self._format_assistant_msg(assistant_msg))
                 self.history.append(assistant_msg)
                 if not actions:
                     break
-                had_action = False
+                results: list[dict[str, Any]] = [
+                    {"role": "tool", "tool_call_id": action["call_id"], "name": action["name"], "content": "未完成"}
+                    for action, _ in func_actions
+                ]
                 self._tool_loop_active = True
+                tool_started = time.monotonic()
                 try:
-                    func_actions: list[tuple[dict[str, Any], dict[str, Any]]] = []
                     for act in actions:
                         if act["kind"] == "web_search":
                             items = act.get("data") or []
@@ -1701,71 +1656,51 @@ class AgentCore:
                                 else AgentCore._short_json(items)
                             )
                             logger.info(f"WebSearch: {details or '(无详情)'}")
-                            had_action = True
+
+                    parallel: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                    for result, (_, params) in zip(results, func_actions, strict=True):
+                        registration = ToolRegistry._tools.get(result["name"])
+                        if registration is not None and registration.parallel_safe:
+                            parallel.append((result, params))
                             continue
-                        try:
-                            params = json.loads(cast(str, act["arguments"]))
-                        except json.JSONDecodeError as e:
-                            logger.error("错误的JSON，重试: " + repr(e))
-                            await self._history_fix()
-                            await self._event_handler(
-                                data=data, ev_type=ev_type, scene_id=scene_id, ctx=ctx, tool_choice=tool_choice
-                            )
-                            return
-                        func_actions.append((act, params))
-
-                    async def dispatch_one(
-                        action: dict[str, Any],
-                        params: dict[str, Any],
-                    ) -> tuple[str, str, dict[str, Any], Any]:
-                        name = cast(str, action["name"])
-                        call_id = cast(str, action["call_id"])
-                        try:
-                            rs = await ToolRegistry.dispatch(name, params, ctx)
-                        except Exception as e:
-                            rs = repr(e)
-                        return name, call_id, params, rs
-
-                    def append_result(result: tuple[str, str, dict[str, Any], Any]) -> None:
-                        name, call_id, params, rs = result
-                        logger.info(
-                            f"已完成工具调用： {name}({', '.join([x + '=' + str(params[x]) for x in params])}) -> {rs}"
-                        )
-                        self.history.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": str(rs)})
-
-                    waves: list[tuple[bool, list[tuple[dict[str, Any], dict[str, Any]]]]] = []
-                    for action, params in func_actions:
-                        registration = ToolRegistry._tools.get(cast(str, action["name"]))
-                        parallel = registration is not None and registration.parallel_safe
-                        if parallel and waves and waves[-1][0]:
-                            waves[-1][1].append((action, params))
-                        else:
-                            waves.append((parallel, [(action, params)]))
-                    for parallel, wave in waves:
                         if parallel:
-                            results = await asyncio.gather(*(dispatch_one(action, params) for action, params in wave))
-                            for result in results:
-                                append_result(result)
-                        else:
-                            for action, params in wave:
-                                append_result(await dispatch_one(action, params))
-                    had_action = had_action or bool(func_actions)
+                            await asyncio.gather(*(self._dispatch_tool(ctx, *entry) for entry in parallel))
+                            parallel.clear()
+                        await self._dispatch_tool(ctx, result, params)
+                    if parallel:
+                        await asyncio.gather(*(self._dispatch_tool(ctx, *entry) for entry in parallel))
                 finally:
+                    self.history.extend(results)
+                    ctx.metrics.tool_ms += (time.monotonic() - tool_started) * 1000
+                    self._tool_loop_active = False
                     # 当前 assistant 的所有 function_call 都补完 tool 输出后:
                     # 1) 应用延后的人设切换(切换前自动总结);
                     # 2) 再 flush 通知;中途插入 user 会破坏 function_call↔output 配对。
                     await self._finish_pending_profile_switch()
                     await self._finish_pending_summary()
                     self._flush_notices()
-                    self._tool_loop_active = False
-                if not had_action:
-                    break
             await self.save()
         except asyncio.CancelledError as e:
             logger.error(f"处理中断：{repr(e)}")
             await self._history_fix()
             # 修复后的历史立即落盘:否则重启后会带着悬空 tool_calls 再请求一次(触发 400 重试)
             await self.save()
+
+    @staticmethod
+    async def _dispatch_tool(ctx: ToolContext, result: dict[str, Any], params: dict[str, Any]) -> None:
+        name = result["name"]
+        ctx.metrics.tool_calls += 1
+        try:
+            output = await ToolRegistry.dispatch(name, params, ctx)
+        except Exception as error:
+            output = repr(error)
+        finally:
+            if name == "run_python" and ctx.ptc_sends:
+                result["ptc_sends"] = ctx.ptc_sends
+                ctx.ptc_sends = []
+        result["content"] = str(output)
+        arguments = ", ".join(f"{key}={value}" for key, value in params.items())
+        logger.info(f"已完成工具调用： {name}({arguments}) -> {output}")
 
     # -- LLM 通道抽象(chat completions / responses api) --
 
@@ -1784,35 +1719,21 @@ class AgentCore:
 
     @staticmethod
     def _parse_multimodal_sources(content: str) -> list[tuple[Literal["text", "image"], str]] | None:
-        try:
-            wrapper = json.loads(content)
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(wrapper, dict):
-            return None
-        event = wrapper.get("event")
-        if not isinstance(event, dict):
-            return None
-        payload = event.get("payload")
-        if isinstance(payload, str):
-            try:
-                batch = json.loads(payload)
-            except json.JSONDecodeError:
-                return None
-        else:
-            batch = payload
-        if not isinstance(batch, list):
+        batch = batch_from_content(content)
+        if not batch:
             return None
 
         parts: list[tuple[Literal["text", "image"], str]] = []
         image_count = 0
         for ev in batch:
-            if not isinstance(ev, str):
+            if isinstance(ev, dict) and ev.get("compressed"):
+                note = ev.get("note") or "较早消息的压缩摘要"
+                parts.append(("text", str(note) + "\n" + "\n".join(event_lines(ev))))
                 continue
-            text = ev.strip()
+            text = ev.strip() if isinstance(ev, str) else json.dumps(ev, ensure_ascii=False)
             if text:
                 parts.append(("text", text))
-            for source in _REPR_IMAGE_RE.findall(ev):
+            for source in image_sources(text):
                 if image_count >= 4:
                     break
                 parts.append(("image", source))
@@ -1876,12 +1797,10 @@ class AgentCore:
             parsed = self._parse_multimodal_sources(content)
         if parsed is None:
             return None
-        image_sources = [value for kind, value in parsed if kind == "image"]
-        resolved = await asyncio.gather(*(self._image_source_to_url(source) for source in image_sources))
+        sources = [value for kind, value in parsed if kind == "image"]
+        resolved = await asyncio.gather(*(self._image_source_to_url(source) for source in sources))
         resolved_sources = iter(resolved)
         parts: list[tuple[Literal["text", "image"], str]] = []
-        image_count = 0
-        has_text = any(kind == "text" for kind, _ in parsed)
         for kind, value in parsed:
             if kind == "text":
                 parts.append(("text", value))
@@ -1889,14 +1808,9 @@ class AgentCore:
                 image_url = next(resolved_sources)
                 if image_url:
                     parts.append(("image", image_url))
-                    image_count += 1
                 else:
                     parts.append(("text", "[图片下载失败]"))
 
-        if image_count == 0:
-            return None
-        if not has_text:
-            parts.insert(0, ("text", "用户发送了图片"))
         if extra_text:
             parts.append(("text", extra_text))
         return parts
@@ -2038,11 +1952,14 @@ class AgentCore:
                 out.append({"role": "system", "content": m.get("content", "")})
         return out
 
-    async def _llm_create(self, tool_choice_n: Any) -> Any:
+    async def _llm_create(self, tool_choice_n: Any, correction: str = "") -> Any:
         if self.api_mode == "responses":
+            items = await self._history_to_items()
+            if correction:
+                items.append({"type": "message", "role": "user", "content": correction})
             request: dict[str, Any] = {
                 "model": self.model,
-                "input": await self._history_to_items(),
+                "input": items,
                 "tools": self._tools_for_responses(),
                 "tool_choice": tool_choice_n,
                 # 保持服务端默认的并行工具调用能力;本层会等当前 assistant 的
@@ -2053,18 +1970,43 @@ class AgentCore:
                 # Muse 无法重放裸 rs_ ID;无状态加密 reasoning 需要显式请求。
                 request["store"] = False
                 request["include"] = ["reasoning.encrypted_content"]
+        else:
+            messages = await self._history_to_chat_messages()
+            if correction:
+                messages.append({"role": "user", "content": correction})
+            request = {
+                "model": self.model,
+                "messages": messages,
+                "tools": self.tools,
+                "tool_choice": tool_choice_n,
+                "reasoning_effort": self.reasoning_effort,
+                "extra_body": self.extra,
+            }
+        return await self._request_model(**request)
+
+    async def _request_model(self, *, request_timeout: float | None = None, **request: Any) -> Any:
+        metrics = _turn_metrics.get()
+        waiting = time.monotonic()
+        started = None
+        try:
             async with _llm_concurrency_guard():
-                return await self._oai.responses.create(**request)
-        messages = cast(Any, await self._history_to_chat_messages())
-        async with _llm_concurrency_guard():
-            return await self._oai.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                tools=self.tools,
-                tool_choice=tool_choice_n,
-                reasoning_effort=cast(Any, self.reasoning_effort),
-                extra_body=self.extra,
-            )
+                started = time.monotonic()
+                if metrics is not None:
+                    metrics.llm_calls += 1
+                if self.api_mode == "responses":
+                    call = self._oai.responses.create(**request)
+                else:
+                    call = self._oai.chat.completions.create(**request)
+                response = await asyncio.wait_for(call, timeout=request_timeout)
+        finally:
+            if metrics is not None:
+                ended = time.monotonic()
+                acquired = started if started is not None else ended
+                metrics.llm_wait_ms += (acquired - waiting) * 1000
+                metrics.llm_ms += (ended - acquired) * 1000
+        if metrics is not None:
+            metrics.add_usage(getattr(response, "usage", None))
+        return response
 
     async def _history_to_items(self) -> list[dict[str, Any]]:
         """内部 chat 格式 history → Responses API 输入 items。
@@ -2456,7 +2398,7 @@ class AgentCore:
                 elif itype == "function_call":
                     call_id = getattr(item, "call_id", "")
                     name = getattr(item, "name", "")
-                    arguments = getattr(item, "arguments", "{}")
+                    arguments = getattr(item, "arguments", None)
                     tool_calls.append(
                         {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
                     )
@@ -2495,7 +2437,7 @@ class AgentCore:
                 "kind": "function",
                 "call_id": tc.id,
                 "name": cast(str, cast(Any, tc).function.name),
-                "arguments": cast(str, cast(Any, tc).function.arguments),
+                "arguments": getattr(tc.function, "arguments", None),
             }
             for tc in (mess.tool_calls or [])
         ]

@@ -2,11 +2,9 @@
 
 import re
 import time
-from typing import Any, Literal
+from typing import Any
 
 from modules.AgentTools.registry import ToolRegistry
-
-_TOOLS_SECTION_CACHE: dict[str, tuple[int, str]] = {}
 
 
 def format_remain(secs: float) -> str:
@@ -18,29 +16,6 @@ def format_remain(secs: float) -> str:
     if secs < 86400:
         return f"{secs // 3600}小时{(secs % 3600) // 60:02d}分"
     return f"{secs // 86400}天{(secs % 86400) // 3600}小时"
-
-
-def build_tools_section(role: Literal["main", "system"] = "main") -> str:
-    cached = _TOOLS_SECTION_CACHE.get(role)
-    if cached is not None and cached[0] == ToolRegistry._version:
-        return cached[1]
-    groups: dict[str, list[str]] = {}
-    group_by_name = {registration.name: registration.group for registration in ToolRegistry.registrations()}
-    for tool in ToolRegistry.schema(role=role):
-        function = tool["function"]
-        name = function["name"]
-        params = function.get("parameters", {}).get("properties", {})
-        args = ", ".join(params.keys())
-        description = str(function.get("description") or "").strip()
-        summary = description.splitlines()[0] if description else ""
-        groups.setdefault(group_by_name.get(name, "other"), []).append(f"- `{name}({args})` {summary}")
-    lines: list[str] = []
-    for group in sorted(groups):
-        lines.append(f"[{group}]")
-        lines.extend(groups[group])
-    result = "\n".join(lines)
-    _TOOLS_SECTION_CACHE[role] = (ToolRegistry._version, result)
-    return result
 
 
 def parse_duration_minutes(text: str) -> float | None:

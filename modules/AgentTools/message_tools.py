@@ -1,10 +1,8 @@
 """消息类工具:发消息、撤回、查消息、合并转发长文本。"""
 
-import asyncio
 import dataclasses
 import difflib
 import json
-import math
 from typing import Any
 
 from hyperot.v2 import Message, UnknownSegment
@@ -218,9 +216,8 @@ class MessageTools(AgentToolBase):
         assert new_mess is not None
         if err := _check_len(new_mess):
             return err
-        await asyncio.sleep(math.log(len(str(new_mess)) + 3))
-        result = await ctx.actions.group(str(group_id)).send(new_mess)
-        return f"群消息发送成功：group_id={group_id}，message_id={result.message_id}"
+        message_id = await ctx.send_message("group", group_id, new_mess)
+        return f"群消息发送成功：group_id={group_id}，message_id={message_id}"
 
     @tool(group="qq", parallel_safe=False)
     async def send_private_msg(self, ctx: ToolContext, user_id: int, message: SegmentsArg) -> Any:
@@ -242,8 +239,8 @@ class MessageTools(AgentToolBase):
         assert new_mess is not None
         if err := _check_len(new_mess):
             return err
-        result = await ctx.actions.user(str(user_id)).send(new_mess)
-        return f"私聊消息发送成功：user_id={user_id}，message_id={result.message_id}"
+        message_id = await ctx.send_message("private", user_id, new_mess)
+        return f"私聊消息发送成功：user_id={user_id}，message_id={message_id}"
 
     @tool(group="qq")
     async def poke(self, ctx: ToolContext, user_id: int, group_id: int | None = None) -> str:
@@ -299,11 +296,11 @@ class MessageTools(AgentToolBase):
         assert node_payloads is not None
         fwd = Message(_unknown({"type": "forward", "data": {"content": node_payloads}}))
         if group_id is not None:
-            result = await ctx.actions.group(str(group_id)).send(fwd)
-            return f"合并转发发送成功：group_id={group_id}，message_id={result.message_id}"
+            message_id = await ctx.send_message("group", group_id, fwd)
+            return f"合并转发发送成功：group_id={group_id}，message_id={message_id}"
         assert user_id is not None
-        result = await ctx.actions.user(str(user_id)).send(fwd)
-        return f"合并转发发送成功：user_id={user_id}，message_id={result.message_id}"
+        message_id = await ctx.send_message("private", user_id, fwd)
+        return f"合并转发发送成功：user_id={user_id}，message_id={message_id}"
 
     @tool(group="qq")
     async def set_group_reaction(

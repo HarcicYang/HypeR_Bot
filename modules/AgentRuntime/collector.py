@@ -2,7 +2,6 @@
 
 import asyncio
 import inspect
-import math
 import time
 import traceback
 from collections.abc import Awaitable, Callable
@@ -11,7 +10,7 @@ from typing import Any, Literal, Protocol, TypeGuard
 
 from hyperot import configurator, hyperogger
 
-from modules.AgentRuntime.models import EvType, PermGroup
+from modules.AgentRuntime.models import EvType, PermGroup, TurnMetrics
 
 config = configurator.BotConfig.get("hyper-bot")
 logger = hyperogger.Logger()
@@ -64,6 +63,7 @@ class EventHandlerCore(Protocol):
         principal_id: int | None = None,
         self_id: int | None = None,
         tool_choice: str = "auto",
+        metrics: TurnMetrics | None = None,
     ) -> None: ...
 
 
@@ -75,6 +75,7 @@ class Collector:
         sid: int,
         stype: Literal["grp", "usr"],
         resolve_core: Callable[[], EventHandlerCore | Awaitable[EventHandlerCore | None] | None],
+        on_immediate_done: Callable[[], None] | None = None,
     ) -> None:
         """resolve_core: 使用当前会话的 AgentCore(惰性解析)。
 
@@ -97,14 +98,22 @@ class Collector:
             self.max_buffer = DEFAULT_MAX_BUFFER
             self.keep_after_compress = DEFAULT_KEEP_AFTER_COMPRESS
         self.buffer: list[Any] = []
-        self.delay = 8.0
-        self.doing_task: asyncio.Task[Any] | None = None
-        self.last_receive = 0.0
-        self.active = False
-        self.replying = False
-        self.principal_id: int | None = None
-        self.perm_group: PermGroup = "member"
-        self.self_id: int | None = None
+        self._on_immediate_done = on_immediate_done
+        self.doing_task: asyncio.Task[None] | None = None
+        self._wake = asyncio.Event()
+        self._pending: TurnMetrics | None = None
+        self._deadline = 0.0
+        self._trigger: tuple[int | None, PermGroup, int | None] = (None, "member", None)
+
+    @property
+    def active(self) -> bool:
+        return self.doing_task is not None and not self.doing_task.done()
+
+    def shutdown(self) -> None:
+        self._pending = None
+        self.buffer.clear()
+        if self.doing_task is not None:
+            self.doing_task.cancel()
 
     def _timeline(self, events: list[Any]) -> str:
         """把事件渲染为时间线文本;已折叠的摘要条目直接取其摘要正文。"""
@@ -135,11 +144,10 @@ class Collector:
             1 for item in folded if not _is_digest(item)
         )
         if len(text) > self.max_summary_chars:
-            tail = text[-(self.max_summary_chars - len(TRUNCATED_MARK) - 1) :]
-            newline = tail.find("\n")
-            if 0 <= newline < 200:
-                tail = tail[newline + 1 :]
-            text = f"{TRUNCATED_MARK}\n{tail}"
+            start = len(text) - self.max_summary_chars + len(TRUNCATED_MARK) + 1
+            boundary = text.find("\n", start - 1)
+            tail = text[boundary + 1 :] if boundary >= 0 else text[start:]
+            text = f"{TRUNCATED_MARK}\n{tail}"[: self.max_summary_chars]
         self.buffer.insert(
             0,
             {
@@ -158,97 +166,73 @@ class Collector:
         folded = self._compress()
         logger.info(f"{self.stype} {self.sid}: 缓存达 {before} 条,已把最早的 {folded} 条折叠为压缩摘要")
 
-    def _update_delay(self, last: float, length: int) -> None:
-        rate = last / self.delay
-        weight = 1 if length * 0.2 <= 1 else length * 0.2
-        self.delay = (2 / 3) * (1 - math.cos(math.pi * rate)) + (2 / 3) * weight + 2.5
-        self.delay = max(min(self.delay, 16), 5)
-
-    async def append(self, event: Any) -> None:
-        await self.append_batch([event])
-
-    async def append_passive(self, event_data: Any) -> None:
-        """只把事件放进 buffer,不更新节奏、不重置收集窗口(供通知与非白名单消息使用)。"""
-        self.buffer.append(event_data)
+    def append_passive(self, event: Any) -> None:
+        self.buffer.append(event)
         self._maybe_compress()
 
-    @staticmethod
-    def _event_length(event: Any) -> int:
-        if isinstance(event, str):
-            return len(event)
-        message = getattr(event, "message", None)
-        if message is not None:
-            return len(str(message))
-        return len(str(event))
+    def trigger(
+        self,
+        event: Any,
+        principal_id: int | None,
+        perm_group: PermGroup,
+        self_id: int | None,
+        *,
+        immediate: bool,
+    ) -> None:
+        now = time.monotonic()
+        self.append_passive(event)
+        self._trigger = principal_id, perm_group, self_id
+        if self._pending is None:
+            self._pending = TurnMetrics(started=now, trigger="normal")
+            self._deadline = now + 3
+        if immediate:
+            self._pending.trigger = "immediate"
+            self._deadline = min(self._deadline, now)
+        elif now < self._deadline:
+            self._deadline = min(now + 3, self._pending.started + 8)
+        if not self.active:
+            self.doing_task = asyncio.create_task(self._run())
+        elif immediate:
+            self._wake.set()
 
-    async def append_batch(self, events: list[Any]) -> None:
-        if not events:
-            return
-        had_pending = bool(self.buffer)
-        self.buffer.extend(events)
-        self._maybe_compress()
-        now = time.time()
-        latest = events[-1]
-        length = self._event_length(latest)
-        if had_pending:
-            self._update_delay(now - self.last_receive, length)
-        else:
-            weight = 1 if length * 0.2 <= 1 else length * 0.2
-            self.delay = max(min(self.delay * weight, 16), 5)
-        self.last_receive = now
-        if self.active and not self.replying:
-            if self.doing_task is not None and not self.doing_task.done():
-                self.doing_task.cancel()
-            self.doing_task = asyncio.create_task(self._sleep_loop())
-
-    async def start(self, principal_id: int | None, perm_group: PermGroup, self_id: int | None = None) -> None:
-        if self.active or self.replying:
-            return
-        self.active = True
-        self.principal_id = principal_id
-        self.perm_group = perm_group
-        self.self_id = self_id
-        if self.doing_task is not None and not self.doing_task.done():
-            self.doing_task.cancel()
-        self.doing_task = asyncio.create_task(self._sleep_loop())
-
-    async def _sleep_loop(self) -> None:
-        try:
-            await asyncio.sleep(self.delay)
-            core = self._resolve_core()
-            if inspect.isawaitable(core):
-                core = await core
-            if core is None:
-                # 核心暂不可用(管理器未就绪/被回收后尚不可建):保留 buffer,结束本窗口,
-                # 由后续消息重新拉起,不丢弃已缓存内容。
-                if self.buffer:
-                    self.active = True
-                    self.doing_task = asyncio.create_task(self._sleep_loop())
-                else:
-                    self.active = False
-                return
-            self.replying = True
-            raw_batch = list(self.buffer)
-            batch = [item if isinstance(item, (str, dict)) else event_repr(item) for item in raw_batch]
+    async def _run(self) -> None:
+        while self._pending is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining > 0:
+                self._wake.clear()
+                try:
+                    async with asyncio.timeout(remaining):
+                        await self._wake.wait()
+                except TimeoutError:
+                    pass
+                continue
             try:
-                await core.event_handler(
-                    event=batch,
-                    ev_type="group" if self.stype == "grp" else "private",
-                    scene_id=self.sid,
-                    perm_group=self.perm_group,
-                    principal_id=self.principal_id,
-                    self_id=self.self_id,
-                )
+                core = self._resolve_core()
+                if inspect.isawaitable(core):
+                    core = await core
             except Exception:
                 logger.error(traceback.format_exc())
-            finally:
-                self.replying = False
-                batch_ids = {id(item) for item in raw_batch}
-                self.buffer = [item for item in self.buffer if id(item) not in batch_ids]
-                if self.buffer:
-                    self.active = True
-                    self.doing_task = asyncio.create_task(self._sleep_loop())
-                else:
-                    self.active = False
-        except asyncio.CancelledError:
-            pass
+                core = None
+            if core is None:
+                await asyncio.sleep(3)
+                continue
+
+            metrics, self._pending = self._pending, None
+            metrics.collect_ms = (self._deadline - metrics.started) * 1000
+            principal_id, perm_group, self_id = self._trigger
+            batch = self.buffer
+            self.buffer = []
+            try:
+                await core.event_handler(
+                    event=[item if isinstance(item, (str, dict)) else event_repr(item) for item in batch],
+                    ev_type="group" if self.stype == "grp" else "private",
+                    scene_id=self.sid,
+                    perm_group=perm_group,
+                    principal_id=principal_id,
+                    self_id=self_id,
+                    metrics=metrics,
+                )
+                if metrics.trigger == "immediate" and self._on_immediate_done is not None:
+                    self._on_immediate_done()
+            except Exception:
+                logger.error(traceback.format_exc())

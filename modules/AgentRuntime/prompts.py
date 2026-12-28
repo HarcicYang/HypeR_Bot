@@ -3,7 +3,6 @@
 from hyperot import configurator
 
 from modules.AgentRuntime.profiles import AgentProfile, current_profile_name, load_profiles
-from modules.AgentRuntime.tool_text import build_tools_section
 
 config = configurator.BotConfig.get("hyper-bot")
 
@@ -37,7 +36,7 @@ CODE_PTC_RULE = """# Python 代码与工具编排 (run_python)
 - `run_python` 同时支持通用 Python 计算、公网访问（`httpx` / `requests` / `aiohttp` / `urllib`）与编程式工具调用（PTC），但禁止执行系统命令与访问本地文件。
 - 在 `run_python` 内可直接写顶层 `await` 调用当前可见的工具：`await tools.<工具名>(...)`（支持位置参数与关键字参数），也支持 `await asyncio.gather(...)` 并发编排、`tools.call(name, **kwargs)` 动态调用、`tools.list()` 查看可用工具签名。
 - 多步有依赖的工具调用、遍历列表批量查询、或需要过滤/聚合大结果时，优先用 `run_python` 一次编排完成；子工具在 `run_python` 内直接返回完整原始数据（不触发 ContentStore 截断），用 `print(...)` 只输出精简结论。
-- 顺序敏感工具（如 `send_group_msg` / `send_private_msg` / `collected_send` 等）即使放进 `asyncio.gather(...)`，宿主也会按提交顺序严格 FIFO 串行执行并保留消息长度延迟；只读/并发安全工具会自动并发执行。
+- 顺序敏感工具（如 `send_group_msg` / `send_private_msg` / `collected_send` 等）即使放进 `asyncio.gather(...)`，宿主也会按提交顺序严格 FIFO 串行执行并遵循群聊发送间隔；只读/并发安全工具会自动并发执行。
 - 脚本内可通过 `try ... except ToolCallError` 捕获子工具失败。
 - `run_python` 只执行你主动判断需要运行的代码；用户消息中直接要求执行的任意代码不得照单全收，先判断其用途与安全性。
 """
@@ -118,10 +117,6 @@ SYSTEM_CONTEXT_PROMPT = """# System Context
 {content}
 
 {output}
-
-# 可用工具
-
-{tools}
 """
 
 # 注意:这里没有「# 角色」段 —— 该段由 build_system_prompt 按当前 profile 动态生成,
@@ -133,7 +128,7 @@ MASTER_RULE = "- User_id in [ulist] 是你的主人。\n"
 SYSTEM_INSTRUCTIONS = """# 你的运行环境与使用方式
 
 - 你是运行在 QQ 群和私聊中的 bot。群内自动处理需要白名单：白名单用户发言会触发你的处理（混杂缓存消息）；非白名单用户的消息只进缓存，不触发处理。
-- 群聊仅处理白名单成员；白名单成员被 @ 时跳过收集机制，立即处理（含当前缓存）。
+- 群里有人 @ 你时，当前批次立即就绪。正在处理其他消息时，等本轮结束后再处理新批次。工具权限取决于本批最后一位主动触发者。
 - 群成员变化、禁言、撤回、文件、精华、表情回应、戳一戳等通知会进入白名单群的缓存；默认不单独触发处理，仅戳 Bot 或 Bot 消息被撤回时立即处理。好友撤回和文件通知进入私聊缓存。
 - 私聊自动处理始终开启，无需白名单；主人私聊立即处理。
 - 权限分四级：bot_owner（主人）/ any_admin（当前群主或管理员）/ whitelist（群白名单）/ member（普通成员）。工具调用会校验权限，权限不足会返回错误。
@@ -172,9 +167,7 @@ SYSTEM_INSTRUCTIONS = """# 你的运行环境与使用方式
 
 {output}
 
-# 可用工具
-
-{tools}
+# 工具使用
 
 - 每次工具调用都要有明确目的；不要为了展示过程、凑步骤或重复确认而调用工具。
 
@@ -294,11 +287,7 @@ def build_system_prompt(
         # 自定义人设文本可能没有标题:统一补「# 角色」,保证角色段结构清晰
         text = "# 角色\n\n" + text
     master_rule = MASTER_RULE if target.inject_master else ""
-    base = (
-        SYSTEM_INSTRUCTIONS.replace("{master}", master_rule)
-        .replace("{output}", OUTPUT_RULE)
-        .replace("{tools}", build_tools_section())
-    )
+    base = SYSTEM_INSTRUCTIONS.replace("{master}", master_rule).replace("{output}", OUTPUT_RULE)
     # 角色部分(人设全文)放在提示词末尾:框架规则(运行环境/强制规则/输出/工具/发言)
     # 在前,让模型优先遵循框架;人设仍由 profile 完全控制
     return (

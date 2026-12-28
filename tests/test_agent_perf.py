@@ -10,12 +10,13 @@ import types
 import unittest
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 from cfgr.manager import Serializers
 from hyperot import configurator
+from openai.types.chat import ChatCompletionMessage
 from typing_extensions import override
 
 try:
@@ -23,12 +24,15 @@ try:
 except KeyError:
     configurator.BotConfig.load_from("config.json", Serializers.JSON, "hyper-bot")
 
-from modules.AgentRuntime import content_store  # noqa: E402
+from modules.AgentRuntime import collector, content_store, models  # noqa: E402
 from modules.AgentRuntime import core as core_module  # noqa: E402
 from modules.AgentRuntime import profiles as profiles_module  # noqa: E402
+from modules.AgentRuntime.api_profiles import ApiProfile, ApiRuntime  # noqa: E402
+from modules.AgentRuntime.capture import decode_message_event  # noqa: E402
 from modules.AgentRuntime.core import AgentCore  # noqa: E402
+from modules.AgentRuntime.models import TurnMetrics  # noqa: E402
 from modules.AgentRuntime.sticker_store import StickerStore  # noqa: E402
-from modules.AgentTools import memory_store  # noqa: E402
+from modules.AgentTools import code_tools, memory_store, registry  # noqa: E402
 from modules.AgentTools.registry import ToolContext, ToolRegistration, ToolRegistry  # noqa: E402
 
 
@@ -54,6 +58,41 @@ def _event_content(image_source: str) -> str:
     return json.dumps({"event": event, "system_message": "回复消息"}, ensure_ascii=False)
 
 
+def _onebot_message(text: str, message_id: int = 1, *, image: bool = False) -> str:
+    segments = [{"type": "text", "data": {"text": text}}] if text else []
+    if image:
+        segments.append({"type": "image", "data": {"file": "test.jpg", "url": "https://example.org/test.jpg"}})
+    event = decode_message_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "sub_type": "normal",
+            "time": 1766551234,
+            "group_id": 1,
+            "self_id": 99,
+            "user_id": 12,
+            "message_id": message_id,
+            "sender": {"user_id": 12, "nickname": "小明", "role": "member"},
+            "raw_message": "重复的协议字段",
+            "message": segments,
+        }
+    )
+    assert event is not None
+    return collector.event_repr(event)
+
+
+def _chat_reply(*arguments: str, text: str = "", name: str = "task_list") -> Any:
+    calls = [
+        {"id": f"call-{index}", "type": "function", "function": {"name": name, "arguments": raw}}
+        for index, raw in enumerate(arguments)
+    ]
+    message = ChatCompletionMessage.model_validate({"role": "assistant", "content": text, "tool_calls": calls or None})
+    return types.SimpleNamespace(
+        choices=[types.SimpleNamespace(message=message)],
+        usage={"prompt_tokens": 10, "completion_tokens": 4, "prompt_cache_hit_tokens": 2},
+    )
+
+
 class AgentPerformanceTests(unittest.IsolatedAsyncioTestCase):
     @override
     def setUp(self) -> None:
@@ -63,6 +102,325 @@ class AgentPerformanceTests(unittest.IsolatedAsyncioTestCase):
     @override
     def tearDown(self) -> None:
         self._temp.cleanup()
+
+    def _session(self, mode: Literal["chat", "responses"] = "chat") -> tuple[AgentCore, AsyncMock]:
+        manager = Mock()
+        client = Mock(base_url="https://example.org")
+        create = AsyncMock()
+        client.chat.completions.create = client.responses.create = create
+        profile = ApiProfile("offline", client.base_url, "test", "test-model", api_mode=mode, web_search=False)
+        manager.snapshot.return_value = ApiRuntime(profile, client)
+        core = AgentCore(
+            Mock(),
+            manager,
+            history_path=str(self.temp_dir / "history.json"),
+            tasks_path=str(self.temp_dir / "tasks.json"),
+            memory_path=str(self.temp_dir / "memory"),
+        )
+        self.notify = AsyncMock()
+        core._notify_execution_error = self.notify
+        return core, create
+
+    async def test_turn_paces_direct_and_python_sends_and_records_replies(self) -> None:
+        core, create = self._session("responses")
+        now = 5.0
+        sent = []
+
+        async def advance(delay: float) -> None:
+            nonlocal now
+            now += delay
+
+        async def send(message: Any) -> Any:
+            sent.append(now)
+            return types.SimpleNamespace(message_id=str(len(sent)))
+
+        bot = Mock()
+        bot.group.return_value.send = send
+        bot.user.return_value.send = send
+        core.bot_api = bot
+        message = [{"seg": "text", "text": "直接回复"}]
+        script = 'await tools.send_group_msg(1, [{"seg": "text", "text": "脚本内回复"}])'
+        calls = [
+            ("send_private_msg", {"user_id": 12, "message": message}),
+            ("send_group_msg", {"group_id": 1, "message": message}),
+            ("run_python", {"code": script}),
+            ("collected_send", {"group_id": 1, "message": [{"seg": "text", "text": "转发正文"}]}),
+            ("send_group_msg", {"group_id": 2, "message": message}),
+        ]
+        output = [
+            types.SimpleNamespace(type="function_call", call_id=str(index), name=name, arguments=json.dumps(params))
+            for index, (name, params) in enumerate(calls)
+        ]
+        create.side_effect = [types.SimpleNamespace(output=output), types.SimpleNamespace(output=[])]
+        clock = types.SimpleNamespace(monotonic=lambda: now, time=time.time, time_ns=time.time_ns)
+        metrics = TurnMetrics(started=0, collect_ms=3000, trigger="normal")
+        with (
+            patch.object(registry, "time", clock),
+            patch.object(registry, "asyncio", types.SimpleNamespace(sleep=advance)),
+            patch.object(models, "time", clock),
+            patch.object(core_module, "time", clock),
+            patch.object(code_tools, "WORKDIR", str(self.temp_dir)),
+            patch.object(core_module.logger, "info") as log,
+        ):
+            await asyncio.wait_for(core.event_handler(["请转发"], "group", 1, self_id=99, metrics=metrics), 5)
+        self.assertEqual(sent, [5, 5.5, 7, 8.5, 9])
+        self.assertEqual((metrics.tool_calls, metrics.ptc_calls), (5, 1))
+        reports = [json.loads(msg[12:]) for (msg,), _ in log.call_args_list if msg.startswith("[AgentTurn] ")]
+        self.assertEqual(len(reports), 1)
+        keys = ("queue_ms", "first_reply_ms", "tool_ms", "total_ms")
+        self.assertEqual([reports[0][key] for key in keys], [2000, 5500, 4000, 9000])
+        restored, _ = self._session()
+        summary = restored._history_text_for_summary()
+        for text in ("直接回复", "脚本内回复", "转发正文"):
+            self.assertIn(text, summary)
+        self.assertNotIn("ptc_sends", str(await restored._history_to_chat_messages()))
+        self.assertNotIn("ptc_sends", str(await restored._history_to_items()))
+
+    async def test_stop_preserves_completed_send_and_runs_queued_batch(self) -> None:
+        core, create = self._session()
+        second_started = asyncio.Event()
+        sent: list[str] = []
+
+        async def send(message: Any) -> Any:
+            if sent:
+                second_started.set()
+                await asyncio.Event().wait()
+            sent.append(str(message))
+            return types.SimpleNamespace(message_id=42)
+
+        bot = Mock()
+        bot.user.return_value.send = send
+        core.bot_api = bot
+        args = [json.dumps({"user_id": 12, "message": [{"seg": "text", "text": text}]}) for text in ("已发", "中止")]
+        create.side_effect = [_chat_reply(*args, name="send_private_msg"), _chat_reply()]
+        queue = collector.Collector(12, "usr", lambda: core)
+        queue.trigger("第一批", 12, "bot_owner", 99, immediate=True)
+        await asyncio.wait_for(second_started.wait(), 2)
+        queue.trigger("下一批", 12, "bot_owner", 99, immediate=True)
+        self.assertTrue(core.request_stop())
+        assert queue.doing_task is not None
+        await asyncio.wait_for(queue.doing_task, 2)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(create.await_count, 2)
+        request = create.await_args_list[-1].kwargs["messages"]
+        self.assertIn("下一批", request[-1]["content"])
+        self.assertEqual([item["tool_call_id"] for item in request if item["role"] == "tool"], ["call-0", "call-1"])
+        summary = core._history_text_for_summary()
+        self.assertIn("机器人[已发送 私聊 12] 已发", summary)
+        self.assertIn("机器人[未完成 私聊 12] 中止", summary)
+        self.notify.assert_not_awaited()
+
+    async def test_invalid_batch_stops_after_four_requests_without_dispatch(self) -> None:
+        core, create = self._session()
+        create.side_effect = [_chat_reply("{}", raw) for raw in ("{", "null", "[]", '"text"')]
+        metrics = TurnMetrics()
+        with patch.object(ToolRegistry, "dispatch", new_callable=AsyncMock) as dispatch:
+            await asyncio.wait_for(core.event_handler(["请求"], "group", 1, metrics=metrics), 2)
+        dispatch.assert_not_awaited()
+        self.notify.assert_awaited_once()
+        self.assertEqual(create.await_count, 4)
+        self.assertEqual((metrics.status, metrics.llm_calls, metrics.format_retries), ("failed", 4, 3))
+        self.assertEqual(metrics.usage, {"input_tokens": 40, "output_tokens": 16, "cached_tokens": 8})
+        self.assertIsNone(metrics.first_reply_ms)
+        self.assertEqual([entry["role"] for entry in core.history], ["system", "user"])
+        for request in create.await_args_list[1:]:
+            self.assertIn("JSON 对象", request.kwargs["messages"][-1]["content"])
+
+    async def test_responses_regenerates_mixed_batch_and_keeps_completed_calls(self) -> None:
+        core, create = self._session("responses")
+        embedded = '<function_calls><invoke name="task_list"></invoke></function_calls>'
+        first = types.SimpleNamespace(type="function_call", call_id="first", name="task_list", arguments="{}")
+        bad = types.SimpleNamespace(type="function_call", call_id="bad", name="task_list", arguments="null")
+        xml = types.SimpleNamespace(type="message", content=embedded)
+        create.side_effect = [
+            types.SimpleNamespace(
+                output=items, usage={"input_tokens": 20, "input_tokens_details": {"cached_tokens": 7}}
+            )
+            for items in ([first], [bad, xml], [xml], list[Any]())
+        ]
+        metrics = TurnMetrics()
+        await asyncio.wait_for(core.event_handler(["待办"], "private", 1, metrics=metrics), 2)
+        self.assertEqual((metrics.status, metrics.tool_calls, metrics.format_retries), ("completed", 2, 1))
+        self.assertEqual(metrics.usage, {"input_tokens": 80, "cached_tokens": 28})
+        self.assertIn("JSON 对象", create.await_args_list[2].kwargs["input"][-1]["content"])
+        calls = [call["id"] for entry in core.history for call in entry.get("tool_calls") or []]
+        self.assertEqual(calls, [entry["tool_call_id"] for entry in core.history if entry["role"] == "tool"])
+        self.assertEqual(calls[0], "first")
+        self.assertNotIn("bad", calls)
+        self.assertEqual(sum(entry["role"] == "user" for entry in core.history), 1)
+        self.notify.assert_not_awaited()
+
+    async def test_collector_isolates_busy_batches_and_uses_last_trigger(self) -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        batches = []
+
+        async def handle(**batch: Any) -> None:
+            batches.append(batch)
+            entered.set()
+            await release.wait()
+            if len(batches) == 2:
+                queue.append_passive("下次的背景")
+
+        core = Mock(event_handler=handle)
+        queue = collector.Collector(1, "grp", lambda: core)
+        queue.trigger("主人", 10, "bot_owner", 101, immediate=True)
+        await asyncio.wait_for(entered.wait(), 1)
+        worker = queue.doing_task
+        assert worker is not None
+        queue.append_passive("背景")
+        queue.trigger("再次 @", 10, "bot_owner", 101, immediate=True)
+        queue.trigger("成员 @", 20, "whitelist", 102, immediate=True)
+        queue.append_passive("旁听")
+        release.set()
+        await asyncio.wait_for(worker, 1)
+        self.assertEqual([batch["event"] for batch in batches], [["主人"], ["背景", "再次 @", "成员 @", "旁听"]])
+        self.assertEqual(
+            [(batch["principal_id"], batch["perm_group"], batch["self_id"]) for batch in batches],
+            [(10, "bot_owner", 101), (20, "whitelist", 102)],
+        )
+        self.assertEqual(queue.buffer, ["下次的背景"])
+        self.assertFalse(queue.active)
+
+    async def test_collector_deadlines_and_shutdown(self) -> None:
+        core = Mock(event_handler=AsyncMock())
+        queue = collector.Collector(1, "usr", lambda: core)
+        with patch.object(collector, "time") as clock:
+            for arrivals, ready in [([0], 3), ([5, 7, 9, 11], 13)]:
+                for instant in arrivals:
+                    clock.monotonic.return_value = instant
+                    queue.trigger(str(instant), 1, "member", 99, immediate=False)
+                clock.monotonic.return_value = ready
+                assert queue.doing_task is not None
+                await asyncio.wait_for(queue.doing_task, 1)
+                batch = core.event_handler.await_args.kwargs
+                self.assertEqual(batch["metrics"].collect_ms, (ready - arrivals[0]) * 1000)
+                self.assertEqual(batch["event"], list(map(str, arrivals)))
+            queue.trigger("等待重载", 1, "member", 99, immediate=False)
+            await asyncio.sleep(0)
+            queue.shutdown()
+            assert queue.doing_task is not None
+            with self.assertRaises(asyncio.CancelledError):
+                await queue.doing_task
+        self.assertFalse(queue.active)
+        self.assertEqual(core.event_handler.await_count, 2)
+
+    async def test_unload_cancels_collecting_and_waiting_for_model(self) -> None:
+        from modules import Agent
+
+        core, create = self._session()
+        waiting = asyncio.Event()
+        now = 0.0
+        clock = types.SimpleNamespace(monotonic=lambda: now, time=time.time, time_ns=time.time_ns)
+        with patch.object(Agent.ApiProfileManager, "load"):
+            agent = Agent._Agent()
+        agent.session_manager = Mock(aget_core=AsyncMock(return_value=core), _cleanup_task=None)
+        group = agent._collector("group", 1)
+        private = agent._collector("private", 12)
+        permit = asyncio.Semaphore(0)
+
+        async def wait_for_permit() -> bool:
+            waiting.set()
+            return await permit.acquire()
+
+        with (
+            patch.object(Agent, "_agent", agent),
+            patch.object(collector, "time", clock),
+            patch.object(core_module, "time", clock),
+            patch.object(models, "time", clock),
+            patch.dict(core_module.config.others, agent_max_concurrency=1),
+            patch.object(core_module, "_semaphore_limit", 1),
+            patch.object(core_module, "_semaphore", asyncio.Semaphore(1)) as semaphore,
+            patch.object(semaphore, "acquire", wait_for_permit),
+            patch.object(core_module.logger, "info") as log,
+        ):
+            group.trigger(_onebot_message("立即处理"), 12, "whitelist", 99, immediate=True)
+            private.trigger("等待收集", 12, "member", 99, immediate=False)
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            now = 2.0
+            group.trigger("下一批", 12, "whitelist", 99, immediate=True)
+            assert group.doing_task is not None and private.doing_task is not None
+            with patch.object(Agent, "asyncio", Mock(get_running_loop=Mock(side_effect=RuntimeError))):
+                Agent.unload()
+            await asyncio.gather(group.doing_task, private.doing_task, return_exceptions=True)
+        self.assertFalse(agent.collectors or group.active or private.active or core.working)
+        self.assertFalse(group.buffer or private.buffer)
+        create.assert_not_awaited()
+        reports = [json.loads(msg[12:]) for (msg,), _ in log.call_args_list if msg.startswith("[AgentTurn] ")]
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0]["status"], "aborted")
+        self.assertEqual(reports[0]["llm_calls"], 0)
+        self.assertEqual(reports[0]["llm_wait_ms"], 2000)
+
+    async def test_onebot_text_drives_time_window_retrieval(self) -> None:
+        core, create = self._session()
+        core.memory._bm25_only = True
+        now = time.mktime((2026, 5, 10, 12, 0, 0, 0, 0, -1))
+        core.memory.add("约好去看展", extra={"ts": int(now - 86400)})
+        core.memory.add("另一天的记录", extra={"ts": int(now)})
+        create.return_value = _chat_reply()
+        with (
+            patch.object(core, "_image_source_to_url", AsyncMock(return_value=None)),
+            patch.object(memory_store, "time", Mock(time=lambda: now)),
+            patch.object(core.memory, "query_entries", wraps=core.memory.query_entries) as query,
+            patch.object(core.memory, "_vector_ranking") as vector,
+            patch.object(core.memory, "_bm25_ranking") as bm25,
+        ):
+            for text in ("", "？！", "昨天"):
+                await core.event_handler([_onebot_message(text, image=not text)], "group", 1)
+            query.assert_called_once()
+            self.assertEqual(query.call_args.args[0], "昨天")
+            vector.assert_not_called()
+            bm25.assert_not_called()
+        last = create.await_args_list[-1].kwargs["messages"][-1]["content"]
+        self.assertIn("约好去看展", last)
+        self.assertNotIn("另一天的记录", last)
+
+    async def test_folded_image_batch_keeps_context_across_both_apis(self) -> None:
+        core = _new_core()
+        text = "他说 \"好\"\n路径 C:\\test 和 '引号'"
+        digest = {"compressed": True, "summary": _onebot_message(text, 12)}
+        batch = [digest, _onebot_message("看这张", 13, image=True), _onebot_message("补充", 14, image=True)]
+        self.assertEqual(core_module._build_rag_query(batch), text + "\n看这张\n补充")
+        content = json.dumps({"event": {"type": "message_batch", "payload": json.dumps(batch)}})
+        core.history = [{"role": "user", "content": content}]
+        uri = "data:image/jpeg;base64,AAAA"
+        for convert, image_kind in (
+            (core._history_to_chat_messages, "image_url"),
+            (core._history_to_items, "input_image"),
+        ):
+            with patch.object(core, "_image_source_to_url", AsyncMock(side_effect=[uri, None])):
+                parts = (await convert())[-1]["content"]
+            self.assertIn("小明 QQ 12 #12 " + text, parts[0]["text"])
+            self.assertIn("看这张", parts[1]["text"])
+            self.assertEqual(parts[2]["type"], image_kind)
+            self.assertIn(uri, str(parts[2]))
+            self.assertIn("补充", parts[3]["text"])
+            self.assertIn("图片下载失败", parts[4]["text"])
+
+    async def test_long_batch_and_send_outcomes_reach_both_summaries(self) -> None:
+        core, create = self._session()
+        batch = [_onebot_message("背景" * 100, index) for index in range(1, 20)]
+        batch.append(_onebot_message("最后的问题" + "长" * 4600 + "什么时候出发？", 20))
+        args = [json.dumps({"user_id": 12, "message": [{"seg": "text", "text": text}]}) for text in ("九点", "十点")]
+        create.side_effect = [_chat_reply(*args, name="send_private_msg"), _chat_reply()]
+        bot = Mock()
+        bot.user.return_value.send = AsyncMock(side_effect=[types.SimpleNamespace(message_id=42), RuntimeError("失败")])
+        core.bot_api = bot
+        with patch.dict(
+            core_module.config.others, agent_summary_input_chars=1500, agent_profile_summary_chunk_chars=2000
+        ):
+            await core.event_handler(batch, "group", 1, "bot_owner", 12, 99)
+            summary = core._history_text_for_summary()
+            chunks = core._profile_summary_chunks(core.history)
+        self.assertLessEqual(len(summary), 1500)
+        self.assertTrue(all(len(chunk) <= 2000 for chunk in chunks))
+        for archive in (summary, "\n".join(chunks)):
+            self.assertIn("小明 QQ 12 #20 最后的问题", archive)
+            self.assertIn("什么时候出发？", archive)
+            self.assertIn("机器人[已发送 私聊 12] 九点", archive)
+            self.assertIn("机器人[发送失败 私聊 12] 十点", archive)
+            self.assertNotIn("重复的协议字段", archive)
 
     async def test_multimodal_history_reuses_local_image_data(self) -> None:
         core = _new_core()

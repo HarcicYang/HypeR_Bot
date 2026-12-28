@@ -42,6 +42,7 @@ from urllib.parse import urlparse
 
 from hyperot import configurator, hyperogger
 
+from modules.AgentRuntime.history_text import SEND_TOOLS, clip_text, send_record
 from modules.AgentTools.registry import AgentToolBase, ToolContext, ToolRegistry, tool
 
 config = configurator.BotConfig.get("hyper-bot")
@@ -903,7 +904,9 @@ async def _run_once(
                 return
 
     async def _execute_subcall(call_idx: int, req_id: int, tool_name: str, params: dict[str, Any]) -> None:
+        ctx.metrics.ptc_calls += 1
         started = time.monotonic()
+        raw_res = None
         try:
             raw_res = await asyncio.wait_for(
                 ToolRegistry.dispatch(tool_name, params, ctx, allow_preserve=False),
@@ -932,10 +935,14 @@ async def _run_once(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            raw_res = repr(exc)
             logger.info(
                 f"[PTC] #{call_idx}/{max_calls} {tool_name} -> error {exc!r} ({time.monotonic() - started:.2f}s)"
             )
             await _send_result(req_id, tool_name, ok=False, error=repr(exc))
+        finally:
+            if tool_name in SEND_TOOLS:
+                ctx.ptc_sends.append(clip_text(send_record(tool_name, params, raw_res), 4000))
 
     async def _serial_worker() -> None:
         while True:
