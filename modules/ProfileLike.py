@@ -1,6 +1,7 @@
 import asyncio
 import json
 import random
+import re
 import time
 from collections import defaultdict, deque
 from datetime import date
@@ -17,7 +18,7 @@ AUTO_COOLDOWN_SECONDS = 10 * 60
 GEMINI_DECISION_MODEL = "gemini-decision-2"
 GEMINI_DECISION_THRESHOLD = 0.80
 GEMINI_DECISION_CONCURRENCY = 4
-GEMINI_DECISION_DAILY_LIMIT = 500
+GEMINI_DECISION_DAILY_LIMIT = 100000
 
 with open("./assets/quick.json", encoding="utf-8") as f:
     _MESSAGES: dict[str, list[str]] = json.load(f)["profile_like"]
@@ -31,72 +32,227 @@ class EmotionDecisionBackend(Protocol):
     async def should_trigger(self, messages: tuple[str, ...]) -> bool: ...
 
 
+_PUNCTUATION_RE = re.compile(r"[\s，。！？、；：“”‘’（）()\[\]【】,.!?;:\"'`~—…·\-]+")
+
+
+def _normalize_text(text: str) -> str:
+    return _PUNCTUATION_RE.sub("", text).lower()
+
+
 class KeywordEmotionBackend:
     _trigger_phrases = (
+        # 厌世 / 绝望口语
         "不想活",
+        "想死",
+        "活不下去",
+        "活着好累",
         "活着没意思",
-        "不想继续",
-        "不想坚持",
-        "彻底放弃",
-        "放弃一切",
-        "我放弃了",
-        "算了毁灭吧",
-        "我摆烂了",
-        "摆烂吧",
-        "躺平了",
+        "活着干嘛",
+        "不想醒来",
+        "想消失",
+        "消失算了",
+        "想重开",
+        "重开算了",
+        "毁灭吧",
+        "好绝望",
+        "绝望了",
+        "没希望了",
+        "看不到头",
+        # 崩溃 / 难受 / 心累口语
+        "撑不住",
+        "扛不住",
+        "坚持不下去了",
+        "受不了了",
+        "崩溃",
+        "心态崩了",
+        "绷不住了",
+        "破防了",
+        "快疯了",
+        "要碎了",
+        "碎掉了",
+        "好想哭",
+        "快哭了",
+        "越想越委屈",
+        "越想越难受",
+        "心里好难受",
+        "好心累",
+        "好无力",
+        "好窒息",
+        "好压抑",
+        "好内耗",
+        "玉玉了",
+        "太难了",
+        # 自我否定 / 放弃口语
         "没救了",
+        "完蛋了",
+        "啥也干不成",
+        "什么都做不好",
+        "我是废物",
+        "好废",
+        "真废",
+        "好没用",
+        "真没用",
+        "好讨厌自己",
+        "好恨自己",
+        "好失败",
+        "又搞砸了",
+        "没人在乎我",
+        "没人懂我",
+        "算了吧",
+        "摆烂算了",
     )
+
+    _trigger_regex = re.compile(r"(?<![a-z])emo(?![a-z])")
+
     _negative_phrases = (
-        "不想放弃",
-        "不会放弃",
-        "不能放弃",
+        "开玩笑",
+        "玩梗",
+        "别难过",
+        "别难受",
         "别放弃",
-        "不要放弃",
-        "不想摆烂",
-        "拒绝摆烂",
-        "不想躺平",
+        "别哭",
+        "别这样",
+        "别emo",
+        "没事的",
+        "会好的",
+        "加油",
     )
 
     async def should_trigger(self, messages: tuple[str, ...]) -> bool:
-        for text in messages:
-            normalized = "".join(text.split())
-            if any(phrase in normalized for phrase in self._negative_phrases):
-                continue
-            if any(phrase in normalized for phrase in self._trigger_phrases):
-                return True
-        return False
+        if not messages:
+            return False
+        normalized = _normalize_text(messages[-1])
+        if not normalized or any(phrase in normalized for phrase in self._negative_phrases):
+            return False
+        return any(phrase in normalized for phrase in self._trigger_phrases) or bool(
+            self._trigger_regex.search(normalized)
+        )
 
 
 class GeminiDecisionBackend:
     _candidates = (
-        "算了",
-        "不想",
-        "放弃",
-        "没意思",
-        "没意义",
+        # 绝望 / 厌世
+        "不想活",
+        "想死",
+        "活着",
+        "重开",
+        "毁灭",
+        "消失",
+        "绝望",
+        "没希望",
+        "看不到头",
+        # 崩溃 / 痛苦 / 难受
+        "崩",
+        "破防",
+        "碎",
+        "裂开",
+        "麻了",
+        "寄",
+        "完蛋",
+        "完了",
+        "没救",
         "撑不住",
-        "撑不下去",
-        "坚持不下去",
+        "扛不住",
+        "顶不住",
+        "受不了",
+        "忍不了",
+        "坚持不住",
+        "坚持不下",
+        "难受",
+        "难过",
+        "伤心",
+        "委屈",
+        "哭",
+        "痛",
+        "惨",
+        "压抑",
+        "窒息",
+        "煎熬",
+        "无力",
+        "迷茫",
+        "空虚",
+        "孤独",
+        "孤单",
+        "焦虑",
+        "内耗",
+        "抑郁",
+        "玉玉",
+        "郁闷",
+        "好累",
+        "心累",
+        "太累",
+        "累了",
+        "累死",
+        "好烦",
+        "烦死",
+        "快疯",
+        "逼疯",
+        "受够",
+        "救命",
+        "太难了",
+        "糟透",
+        # 放弃 / 自我否定
+        "算了",
+        "放弃",
         "摆烂",
         "躺平",
-        "崩溃",
-        "绝望",
-        "没救",
-        "毁灭吧",
-        "自暴自弃",
-        "一无是处",
-        "活不下去",
+        "没意思",
+        "没意义",
+        "没劲",
+        "白费",
+        "不想干",
+        "不想做",
+        "不想学",
+        "废",
+        "没用",
+        "垃圾",
+        "蠢",
+        "笨",
+        "菜",
+        "小丑",
+        "失败",
+        "挫败",
+        "搞砸",
+        "弄砸",
+        "拖后腿",
+        "多余",
+        "配不上",
+        "自卑",
+        "讨厌自己",
+        "恨自己",
+        "怪我",
+        "我的错",
+        "对不起",
+        "没人懂",
+        "没人在乎",
     )
+    _candidate_regex = re.compile(r"(?<![a-z])(?:emo|remake)(?![a-z])")
     _instructions = (
         "每个文本段是同一人在同一群里发的一条消息，按时间从早到晚排列。"
-        "结合全部消息，尤其是最近的表述，发言者本人目前是否明显表现出自暴自弃、对自己彻底失望或失去继续生活的意愿？"
-        "普通抱怨、暂时疲惫、放弃某件具体的事、玩梗、引用、劝说他人、否定这类想法或语义不明确均判为否。"
+        "结合上下文尤其是最近几条消息，判断发言者本人当前是否明显处于绝望、崩溃、情绪低落、无助或自我否定的状态，适合给一点鼓励和安慰。"
+        "以下情况判为否："
+        "1. 明显是在轻松玩梗、口嗨、反讽或开玩笑，实际上并无低落情绪；"
+        "2. 只是顺口吐槽一下小事、单纯犯困或身体劳累，没有明显的情绪沮丧或崩溃感；"
+        "3. 引用歌词/台词、转述他人或安慰劝说他人；"
+        "4. 前面虽有低落表述但现在已明显好转、话题切回轻松日常。"
     )
 
     def __init__(self) -> None:
         self._slots = asyncio.Semaphore(GEMINI_DECISION_CONCURRENCY)
         self._day = date.today()
         self._requests = 0
+
+    @classmethod
+    def _has_candidate(cls, messages: tuple[str, ...]) -> bool:
+        for text in messages:
+            normalized = _normalize_text(text)
+            if not normalized:
+                continue
+            if any(phrase in normalized for phrase in cls._candidates):
+                return True
+            if cls._candidate_regex.search(normalized):
+                return True
+        return False
 
     def _decide(self, key: str, messages: tuple[str, ...]) -> bool:
         client = get_genai_client(key, decisions=True)
@@ -114,8 +270,7 @@ class GeminiDecisionBackend:
         )
 
     async def should_trigger(self, messages: tuple[str, ...]) -> bool:
-        normalized = "\n".join("".join(text.split()) for text in messages)
-        if not any(phrase in normalized for phrase in self._candidates):
+        if not self._has_candidate(messages):
             return False
         key = ModuleClass.config.others.get("gemini_key")
         if not isinstance(key, str) or not key.strip():
@@ -174,10 +329,10 @@ class ProfileLike(ModuleClass.Module[MessageReceivedEvent]):
         return ModuleClass.ModuleInfo(
             is_hidden=False,
             module_name="ProfileLike",
-            desc="给用户的 QQ 名片点赞，并在群聊中回应明显的自暴自弃表达",
+            desc="给用户的 QQ 名片点赞，并在群聊中鼓励明显情绪低落或崩溃的人",
             helps=(
                 "发送「赞我」给自己点赞 10 次\n"
-                f"根据你在本群最近 {AUTO_WINDOW_SIZE} 条文字消息判断，检测到明显的自暴自弃表达时自动点赞 10 次\n"
+                f"根据你在本群最近 {AUTO_WINDOW_SIZE} 条文字消息判断，检测到明显情绪低落或崩溃时自动点赞 10 次\n"
                 "others.profile_like_emotion_backend 默认 gemini，复用 gemini_key，设为 keyword 可使用本地判断"
             ),
         )
