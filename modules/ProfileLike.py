@@ -13,6 +13,7 @@ from typing_extensions import override
 import ModuleClass
 from modules.AgentRuntime.genai_client import get_genai_client
 
+AUTO_MIN_WINDOW_SIZE = 3
 AUTO_WINDOW_SIZE = 10
 AUTO_COOLDOWN_SECONDS = 10 * 60
 GEMINI_DECISION_MODEL = "gemini-decision-2"
@@ -307,7 +308,7 @@ _EMOTION_BACKEND = _build_emotion_backend()
 async def _should_auto_like(key: tuple[str, str], text: str) -> bool:
     window = _AUTO_WINDOWS[key]
     window.append(text)
-    if len(window) < AUTO_WINDOW_SIZE:
+    if len(window) < AUTO_MIN_WINDOW_SIZE:
         return False
     if key in _AUTO_PENDING or _AUTO_COOLDOWNS.get(key, 0.0) > time.monotonic():
         return False
@@ -332,7 +333,7 @@ class ProfileLike(ModuleClass.Module[MessageReceivedEvent]):
             desc="给用户的 QQ 名片点赞，并在群聊中鼓励明显情绪低落或崩溃的人",
             helps=(
                 "发送「赞我」给自己点赞 10 次\n"
-                f"根据你在本群最近 {AUTO_WINDOW_SIZE} 条文字消息判断，检测到明显情绪低落或崩溃时自动点赞 10 次\n"
+                f"根据你在本群最近 {AUTO_MIN_WINDOW_SIZE}-{AUTO_WINDOW_SIZE} 条文字消息判断，检测到明显情绪低落或崩溃时自动点赞 10 次\n"
                 "others.profile_like_emotion_backend 默认 gemini，复用 gemini_key，设为 keyword 可使用本地判断"
             ),
         )
