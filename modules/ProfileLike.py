@@ -2,6 +2,7 @@ import asyncio
 import json
 import random
 import time
+from collections import defaultdict, deque
 from datetime import date
 from typing import Protocol
 
@@ -11,6 +12,7 @@ from typing_extensions import override
 import ModuleClass
 from modules.AgentRuntime.genai_client import get_genai_client
 
+AUTO_WINDOW_SIZE = 10
 AUTO_COOLDOWN_SECONDS = 10 * 60
 GEMINI_DECISION_MODEL = "gemini-decision-2"
 GEMINI_DECISION_THRESHOLD = 0.80
@@ -20,12 +22,13 @@ GEMINI_DECISION_DAILY_LIMIT = 500
 with open("./assets/quick.json", encoding="utf-8") as f:
     _MESSAGES: dict[str, list[str]] = json.load(f)["profile_like"]
 
+_AUTO_WINDOWS: defaultdict[tuple[str, str], deque[str]] = defaultdict(lambda: deque(maxlen=AUTO_WINDOW_SIZE))
 _AUTO_COOLDOWNS: dict[tuple[str, str], float] = {}
 _AUTO_PENDING: set[tuple[str, str]] = set()
 
 
 class EmotionDecisionBackend(Protocol):
-    async def should_trigger(self, text: str) -> bool: ...
+    async def should_trigger(self, messages: tuple[str, ...]) -> bool: ...
 
 
 class KeywordEmotionBackend:
@@ -54,13 +57,14 @@ class KeywordEmotionBackend:
         "不想躺平",
     )
 
-    async def should_trigger(self, text: str) -> bool:
-        normalized = "".join(text.split())
-        if len(normalized) < 3:
-            return False
-        if any(phrase in normalized for phrase in self._negative_phrases):
-            return False
-        return any(phrase in normalized for phrase in self._trigger_phrases)
+    async def should_trigger(self, messages: tuple[str, ...]) -> bool:
+        for text in messages:
+            normalized = "".join(text.split())
+            if any(phrase in normalized for phrase in self._negative_phrases):
+                continue
+            if any(phrase in normalized for phrase in self._trigger_phrases):
+                return True
+        return False
 
 
 class GeminiDecisionBackend:
@@ -84,7 +88,8 @@ class GeminiDecisionBackend:
         "活不下去",
     )
     _instructions = (
-        "发言者本人是否明显表现出自暴自弃、对自己彻底失望或失去继续生活的意愿？"
+        "每个文本段是同一人在同一群里发的一条消息，按时间从早到晚排列。"
+        "结合全部消息，尤其是最近的表述，发言者本人目前是否明显表现出自暴自弃、对自己彻底失望或失去继续生活的意愿？"
         "普通抱怨、暂时疲惫、放弃某件具体的事、玩梗、引用、劝说他人、否定这类想法或语义不明确均判为否。"
     )
 
@@ -93,11 +98,11 @@ class GeminiDecisionBackend:
         self._day = date.today()
         self._requests = 0
 
-    def _decide(self, key: str, text: str) -> bool:
+    def _decide(self, key: str, messages: tuple[str, ...]) -> bool:
         client = get_genai_client(key, decisions=True)
         response = client.decisions.create(
             model=GEMINI_DECISION_MODEL,
-            input=text,
+            input=[{"type": "text", "text": text} for text in messages],
             questions={"self_abandonment": {"type": "noul", "instructions": self._instructions}},
         )
         answer = response.answers["self_abandonment"]
@@ -108,8 +113,8 @@ class GeminiDecisionBackend:
             and GEMINI_DECISION_THRESHOLD <= probability <= 1
         )
 
-    async def should_trigger(self, text: str) -> bool:
-        normalized = "".join(text.split())
+    async def should_trigger(self, messages: tuple[str, ...]) -> bool:
+        normalized = "\n".join("".join(text.split()) for text in messages)
         if not any(phrase in normalized for phrase in self._candidates):
             return False
         key = ModuleClass.config.others.get("gemini_key")
@@ -125,7 +130,7 @@ class GeminiDecisionBackend:
                 return False
             self._requests += 1
             try:
-                return await asyncio.to_thread(self._decide, key.strip(), text)
+                return await asyncio.to_thread(self._decide, key.strip(), messages)
             except Exception as exc:
                 ModuleClass.logger.warning(f"ProfileLike 决策失败（{type(exc).__name__}）")
                 return False
@@ -145,11 +150,15 @@ _EMOTION_BACKEND = _build_emotion_backend()
 
 
 async def _should_auto_like(key: tuple[str, str], text: str) -> bool:
+    window = _AUTO_WINDOWS[key]
+    window.append(text)
+    if len(window) < AUTO_WINDOW_SIZE:
+        return False
     if key in _AUTO_PENDING or _AUTO_COOLDOWNS.get(key, 0.0) > time.monotonic():
         return False
     _AUTO_PENDING.add(key)
     try:
-        if not await _EMOTION_BACKEND.should_trigger(text):
+        if not await _EMOTION_BACKEND.should_trigger(tuple(window)):
             return False
     finally:
         _AUTO_PENDING.remove(key)
@@ -168,7 +177,7 @@ class ProfileLike(ModuleClass.Module[MessageReceivedEvent]):
             desc="给用户的 QQ 名片点赞，并在群聊中回应明显的自暴自弃表达",
             helps=(
                 "发送「赞我」给自己点赞 10 次\n"
-                "群聊中检测到明显的自暴自弃表达时自动点赞 10 次\n"
+                f"根据你在本群最近 {AUTO_WINDOW_SIZE} 条文字消息判断，检测到明显的自暴自弃表达时自动点赞 10 次\n"
                 "others.profile_like_emotion_backend 默认 gemini，复用 gemini_key，设为 keyword 可使用本地判断"
             ),
         )
